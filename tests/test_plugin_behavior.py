@@ -1,13 +1,14 @@
 import asyncio
 import importlib
 import io
+import json
 import sys
 import tempfile
 import threading
 import types
 import unittest
 import zipfile
-from collections import OrderedDict
+from collections import OrderedDict, UserDict
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -114,6 +115,34 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         event.message_obj.raw_message = None
         self.assertIn("权限不足", await self.plugin.llm_add_session_word(event, "other"))
 
+    async def test_sender_objects_and_mappings_check_both_management_paths(self):
+        cases = [
+            (types.SimpleNamespace(sender=types.SimpleNamespace(role="owner")), True),
+            ({"sender": types.SimpleNamespace(role="admin")}, True),
+            (UserDict({"sender": UserDict({"role": "owner"})}), True),
+            (types.SimpleNamespace(sender=types.SimpleNamespace(role="member")), False),
+            ({"sender": types.SimpleNamespace(role=[])}, False),
+            (types.SimpleNamespace(sender=types.SimpleNamespace()), False),
+            ({"sender": None}, False),
+        ]
+        for index, (raw_message, allowed) in enumerate(cases):
+            with self.subTest(raw_message=raw_message):
+                event = FakeEvent()
+                event.message_obj.raw_message = raw_message
+                command = await self.plugin._process_group_command(
+                    event, f"/屏蔽词 添加 command-{index}", self.session
+                )
+                tool = await self.plugin.llm_add_session_word(event, f"tool-{index}")
+                expected = "已添加" if allowed else "权限不足"
+                self.assertIn(expected, command)
+                self.assertIn(expected, tool)
+        self.assertEqual(len(self.plugin.settings["session_rules"][self.session]), 6)
+
+    async def test_astrbot_admin_remains_allowed_without_sender_role(self):
+        event = FakeEvent(admin=True)
+        event.message_obj.raw_message = None
+        self.assertIn("已添加", await self.plugin.llm_add_session_word(event, "admin-word"))
+
     async def test_default_silent_and_explicit_behavior_are_executed(self):
         event = FakeEvent("owner")
         await self.plugin._process_group_command(event, "/屏蔽词 添加 silent", self.session)
@@ -153,6 +182,44 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.llm_add_global_word(FakeEvent(admin=True), "global")
         self.assertEqual(len(self.plugin._matcher_cache), 0)
         self.assertIsNotNone(self.plugin._get_matcher("other").find_match("global").matched_rule)
+
+    async def test_global_command_merges_rules_persistently_and_invalidates_cache(self):
+        self.plugin.settings = self.module.normalize_settings({"session_rules": {
+            self.session: [{"type": "simple", "pattern": "广告", "behavior": {"mode": "kick"}}],
+            "other": [
+                {"type": "simple", "pattern": "广告", "behavior": {"mode": "mute"}},
+                {"type": "simple", "pattern": "keep"},
+            ],
+        }})
+        self.plugin._get_matcher(self.session)
+        self.plugin._get_matcher("other")
+        with tempfile.TemporaryDirectory() as directory:
+            self.plugin.rules_path = Path(directory) / "rules.json"
+            self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
+            result = await self.plugin._process_group_command(
+                FakeEvent(admin=True), "/全局屏蔽词 添加 广告 --行为 静默", self.session
+            )
+            self.assertIn("已合并 2 条", result)
+            self.assertEqual(len(self.plugin._matcher_cache), 0)
+            saved = json.loads(self.plugin.rules_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved, self.plugin.settings)
+            self.assertNotIn(self.session, saved["session_rules"])
+            self.assertEqual(saved["session_rules"]["other"][0]["pattern"], "keep")
+            for session in (self.session, "other"):
+                self.assertEqual(self.plugin._get_matcher(session).find_match("广告").matched_rule["behavior"]["mode"], "silent")
+
+    async def test_global_tool_reports_merge_and_failed_write_does_not_change_rules(self):
+        self.plugin.settings = self.module.add_session_word(self.plugin.settings, self.session, "word")
+        before = self.plugin.settings
+        self.plugin._write_settings.side_effect = OSError("write failed")
+        with self.assertRaises(OSError):
+            await self.plugin.llm_add_global_word(FakeEvent(admin=True), "word")
+        self.assertIs(self.plugin.settings, before)
+        self.assertIn(self.session, self.plugin.settings["session_rules"])
+        self.plugin._write_settings.side_effect = None
+        result = await self.plugin.llm_add_global_word(FakeEvent(admin=True), "word")
+        self.assertIn("已合并 1 条", result)
+        self.assertNotIn(self.session, self.plugin.settings["session_rules"])
 
     async def test_behavior_only_change_keeps_matchers_and_legacy_inheritance(self):
         self.plugin.settings = self.module.normalize_settings({

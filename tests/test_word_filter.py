@@ -309,16 +309,56 @@ class RuleMatcherTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "已存在"):
             add_session_word(settings, "group-a", "BLOCKED")
         with self.assertRaisesRegex(ValueError, "已存在"):
-            add_global_word(
-                normalize_settings(
-                    {
-                        "session_rules": {
-                            "group-a": [{"type": "simple", "pattern": "blocked"}]
-                        }
-                    }
-                ),
-                "BLOCKED",
-            )
+            add_global_word(settings, "BLOCKED")
+
+    def test_global_rule_merges_sessions_without_mutating_input(self):
+        settings = normalize_settings({
+            "session_rules": {
+                "group-a": [
+                    {"type": "simple", "pattern": "广告", "behavior": {"mode": "kick"}},
+                    {"type": "simple", "pattern": "other"},
+                ],
+                "group-b": [{"type": "simple", "pattern": "广告", "behavior": {"mode": "mute"}}],
+                "group-c": [{"type": "simple", "pattern": "unrelated"}],
+            },
+        })
+        updated = add_global_rule(settings, "广告", behavior={"mode": "silent"})
+        self.assertEqual(len(settings["session_rules"]["group-a"]), 2)
+        self.assertIn("group-b", settings["session_rules"])
+        self.assertEqual([r["pattern"] for r in updated["session_rules"]["group-a"]], ["other"])
+        self.assertNotIn("group-b", updated["session_rules"])
+        self.assertEqual(updated["session_rules"]["group-c"], settings["session_rules"]["group-c"])
+        for session in ("group-a", "group-b", "group-c"):
+            matched = RuleMatcher(updated, updated["session_rules"].get(session, [])).find_match("广告").matched_rule
+            self.assertEqual(matched["behavior"]["mode"], "silent")
+        self.assertNotIn("group-b", remove_global_word(updated, "广告")["session_rules"])
+
+    def test_global_merge_respects_case_and_existing_regex_duplicate_keys(self):
+        for case_sensitive in (False, True):
+            settings = normalize_settings({
+                "case_sensitive": case_sensitive,
+                "session_rules": {
+                    "group-a": [{"type": "simple", "pattern": "blocked"}],
+                    "group-b": [{"type": "simple", "pattern": "BLOCKED"}],
+                },
+            })
+            updated = add_global_word(settings, "BLOCKED")
+            self.assertNotIn("group-b", updated["session_rules"])
+            self.assertEqual("group-a" in updated["session_rules"], case_sensitive)
+        settings = add_session_word(normalize_settings({}), "group", "regex")
+        updated = add_global_rule(settings, "regex", "regex")
+        self.assertEqual(updated["session_rules"], {})
+        self.assertEqual(updated["global_rules"][0]["type"], "regex")
+
+    def test_global_merge_applies_limit_after_removing_duplicates(self):
+        settings = normalize_settings({"session_rules": {
+            "group": [{"type": "simple", "pattern": f"word-{i}"} for i in range(500)]
+        }})
+        merged = add_global_word(settings, "word-0")
+        self.assertEqual(len(merged["session_rules"]["group"]), 499)
+        with self.assertRaisesRegex(ValueError, "总数不能超过"):
+            add_global_word(settings, "new")
+        self.assertEqual(len(settings["session_rules"]["group"]), 500)
 
     def test_session_words_can_repeat_in_different_groups(self):
         first = make_group_session_key("onebot", "bot", "group-a")

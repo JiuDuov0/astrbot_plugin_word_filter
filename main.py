@@ -7,6 +7,7 @@ import sys
 import tempfile
 import zipfile
 from collections import OrderedDict
+from collections.abc import Mapping
 from pathlib import Path
 
 from astrbot.api import AstrBotConfig, logger
@@ -46,6 +47,13 @@ def _format_rule_behavior(rule: dict) -> str:
     duration = behavior.get("mute_duration")
     suffix = f"，{duration} 秒" if duration is not None else ""
     return f"（行为：{label}{suffix}）"
+
+
+def _format_merged_session_rules(previous: dict, updated: dict) -> str:
+    before = sum(len(rules) for rules in previous["session_rules"].values())
+    after = sum(len(rules) for rules in updated["session_rules"].values())
+    removed = before - after
+    return f"已合并 {removed} 条重复的群会话规则，以全局规则行为为准。" if removed else ""
 
 
 def _parse_rule_command_options(value: str) -> tuple[str, dict | None]:
@@ -245,10 +253,11 @@ class WordFilterPlugin(Star):
         try:
             async with self._settings_lock:
                 settings = add_global_rule(self.settings, word, "simple")
+                merge_info = _format_merged_session_rules(self.settings, settings)
                 self._save_settings(settings)
         except ValueError as error:
             return str(error)
-        return "已添加全局屏蔽词。"
+        return f"已添加全局屏蔽词。{merge_info}"
 
     async def _call_group_action(self, event, action: str, **params) -> None:
         bot = getattr(event, "bot", None)
@@ -336,11 +345,15 @@ class WordFilterPlugin(Star):
         if event.is_admin():
             return True
         raw_message = getattr(event.message_obj, "raw_message", None)
-        if isinstance(raw_message, dict):
+        if isinstance(raw_message, Mapping):
             sender = raw_message.get("sender")
         else:
             sender = getattr(raw_message, "sender", None)
-        return isinstance(sender, dict) and sender.get("role") in {"owner", "admin"}
+        if isinstance(sender, Mapping):
+            role = sender.get("role")
+        else:
+            role = getattr(sender, "role", None)
+        return isinstance(role, str) and role in {"owner", "admin"}
 
     async def _process_group_command(
         self, event: AstrMessageEvent, text: str, session_key: str
@@ -427,6 +440,10 @@ class WordFilterPlugin(Star):
                     if action == "添加"
                     else remove_global_rule(self.settings, pattern, rule_type)
                 )
+                merge_info = (
+                    _format_merged_session_rules(self.settings, settings)
+                    if action == "添加" else ""
+                )
                 self._save_settings(settings)
         except ValueError as error:
             return str(error)
@@ -435,7 +452,7 @@ class WordFilterPlugin(Star):
             if action == "添加"
             else ""
         )
-        return f"已{action}全局屏蔽规则。{behavior_info}"
+        return f"已{action}全局屏蔽规则。{behavior_info}{merge_info}"
 
     @staticmethod
     def _build_source_archive(plugin_root: Path) -> bytes:

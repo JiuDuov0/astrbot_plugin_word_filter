@@ -243,12 +243,16 @@ def add_global_rule(
     if any(
         _rule_key(existing, normalized["case_sensitive"]) == key
         for existing in normalized["global_rules"]
-    ) or any(
-        _rule_key(existing, normalized["case_sensitive"]) == key
-        for rules in normalized["session_rules"].values()
-        for existing in rules
     ):
-        raise ValueError("该规则已存在于全局或会话规则中")
+        raise ValueError("该规则已存在于全局规则中")
+    normalized["session_rules"] = {
+        session_key: remaining
+        for session_key, rules in normalized["session_rules"].items()
+        if (remaining := [
+            existing for existing in rules
+            if _rule_key(existing, normalized["case_sensitive"]) != key
+        ])
+    }
     normalized["global_rules"].append(candidate)
     return normalize_settings(normalized)
 

@@ -15,7 +15,6 @@ class PluginImportTests(unittest.TestCase):
 
         astrbot = types.ModuleType("astrbot")
         api = types.ModuleType("astrbot.api")
-        api.AstrBotConfig = object
         api.logger = object()
         event = types.ModuleType("astrbot.api.event")
         event.AstrMessageEvent = object

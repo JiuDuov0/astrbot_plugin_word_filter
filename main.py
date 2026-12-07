@@ -8,9 +8,10 @@ import tempfile
 import zipfile
 from collections import OrderedDict
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
-from astrbot.api import AstrBotConfig, logger
+from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 from astrbot.api.util import get_astrbot_plugin_data_path
@@ -24,6 +25,7 @@ from .word_filter import (
     normalize_settings,
     remove_global_rule,
     remove_session_word,
+    set_rule_behavior,
 )
 
 PLUGIN_NAME = "astrbot_plugin_word_filter"
@@ -37,6 +39,12 @@ COMMAND_BEHAVIOR_MODES = {
 }
 COMMAND_BEHAVIOR_LABELS = {value: key for key, value in COMMAND_BEHAVIOR_MODES.items()}
 COMMAND_USAGE = "可选参数：--行为 静默|回复|撤回|禁言|踢出|撤回禁言踢出 [--秒 秒数]"
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    reply: str
+    succeeded: bool
 
 
 def _format_rule_behavior(rule: dict) -> str:
@@ -101,7 +109,7 @@ def _parse_regex_json(value: str, action: str) -> tuple[str, dict | None]:
 
 
 class WordFilterPlugin(Star):
-    def __init__(self, context: Context, config: AstrBotConfig):
+    def __init__(self, context: Context):
         super().__init__(context)
         self.rules_path = (
             Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME / "rules.json"
@@ -114,7 +122,7 @@ class WordFilterPlugin(Star):
         if self.rules_path.exists():
             self.settings = self._read_settings()
         else:
-            self.settings = self._migrate_legacy_config(config)
+            self.settings = normalize_settings({})
             self._write_settings(self.settings)
 
         self._matcher_cache = OrderedDict()
@@ -131,26 +139,22 @@ class WordFilterPlugin(Star):
             "Save word filter rules",
         )
         context.register_web_api(
+            f"/{PLUGIN_NAME}/rules/behavior",
+            self.save_rule_behavior,
+            ["POST"],
+            "Save a rule's behavior",
+        )
+        context.register_web_api(
+            f"/{PLUGIN_NAME}/rules/add",
+            self.add_rule,
+            ["POST"],
+            "Add a word filter rule",
+        )
+        context.register_web_api(
             f"/{PLUGIN_NAME}/source",
             self.download_source,
             ["GET"],
             "Download plugin source code",
-        )
-
-    def _migrate_legacy_config(self, config: AstrBotConfig) -> dict:
-        legacy_words = config.get("blocked_words", [])
-        if not isinstance(legacy_words, list):
-            legacy_words = []
-        return normalize_settings(
-            {
-                "rules": [
-                    {"type": "simple", "pattern": word}
-                    for word in legacy_words
-                    if isinstance(word, str)
-                ],
-                "case_sensitive": config.get("case_sensitive", False),
-                "behavior": {"mode": "silent", "reply": ""},
-            }
         )
 
     def _read_settings(self) -> dict:
@@ -357,7 +361,7 @@ class WordFilterPlugin(Star):
 
     async def _process_group_command(
         self, event: AstrMessageEvent, text: str, session_key: str
-    ):
+    ) -> CommandResult | None:
         parts = text.strip().split(maxsplit=2)
         if not parts:
             return None
@@ -367,20 +371,22 @@ class WordFilterPlugin(Star):
             command = "/" + command
         if command == "/屏蔽词":
             if len(parts) < 2:
-                return f"用法：/屏蔽词 添加 <词语>、/屏蔽词 删除 <词语>、/屏蔽词 列表；添加可带 {COMMAND_USAGE}"
+                return CommandResult(f"用法：/屏蔽词 添加 <词语>、/屏蔽词 删除 <词语>、/屏蔽词 列表；添加可带 {COMMAND_USAGE}", False)
             action = parts[1]
             if action == "列表":
+                if len(parts) > 2:
+                    return CommandResult("用法：/屏蔽词 列表", False)
                 words = [
                     rule["pattern"] + _format_rule_behavior(rule)
                     for rule in self.settings["session_rules"].get(session_key, [])
                 ]
-                return "本群会话屏蔽词：" + ("、".join(words) if words else "暂无")
+                return CommandResult("本群会话屏蔽词：" + ("、".join(words) if words else "暂无"), True)
             if action not in {"添加", "删除"}:
-                return f"用法：/屏蔽词 添加 <词语>、/屏蔽词 删除 <词语>、/屏蔽词 列表；添加可带 {COMMAND_USAGE}"
+                return CommandResult(f"用法：/屏蔽词 添加 <词语>、/屏蔽词 删除 <词语>、/屏蔽词 列表；添加可带 {COMMAND_USAGE}", False)
             if not self._can_manage_session_rules(event):
-                return "权限不足：只有群主、群管理员或 AstrBot 管理员可以管理本群屏蔽词。"
+                return CommandResult("权限不足：只有群主、群管理员或 AstrBot 管理员可以管理本群屏蔽词。", False)
             if len(parts) < 3 or not parts[2].strip():
-                return f"请提供要{action}的词语。"
+                return CommandResult(f"请提供要{action}的词语。", False)
             try:
                 pattern, rule_behavior = (
                     _parse_rule_command_options(parts[2])
@@ -397,34 +403,36 @@ class WordFilterPlugin(Star):
                     )
                     self._save_settings(settings)
             except ValueError as error:
-                return str(error)
+                return CommandResult(str(error), False)
             behavior_info = (
                 _format_rule_behavior({"behavior": rule_behavior})
                 if action == "添加"
                 else ""
             )
-            return f"已{action}本群会话屏蔽词。{behavior_info}"
+            return CommandResult(f"已{action}本群会话屏蔽词。{behavior_info}", True)
 
         if command not in {"/全局屏蔽词", "/全局正则"}:
             return None
         if len(parts) < 2:
-            return "用法：/全局屏蔽词 添加|删除 <词语>；/全局正则 添加|删除 <表达式>"
+            return CommandResult("用法：/全局屏蔽词 添加|删除 <词语>；/全局正则 添加|删除 <表达式>", False)
         if not event.is_admin():
-            return "只有 AstrBot 管理员可以管理全局屏蔽规则。"
+            return CommandResult("只有 AstrBot 管理员可以管理全局屏蔽规则。", False)
 
         action = parts[1]
         rule_type = "regex" if command == "/全局正则" else "simple"
         if action == "列表":
+            if len(parts) > 2:
+                return CommandResult(f"用法：{command} 列表", False)
             rules = [
                 f"{'正则' if rule['type'] == 'regex' else '简单'}："
                 f"{rule['pattern']}{_format_rule_behavior(rule)}"
                 for rule in self.settings["global_rules"]
             ]
-            return "全局屏蔽规则：" + ("；".join(rules) if rules else "暂无")
+            return CommandResult("全局屏蔽规则：" + ("；".join(rules) if rules else "暂无"), True)
         if action not in {"添加", "删除"}:
-            return f"用法：/全局屏蔽词 添加|删除 <词语>；/全局正则 添加|删除 <表达式>；添加可带 {COMMAND_USAGE}"
+            return CommandResult(f"用法：/全局屏蔽词 添加|删除 <词语>；/全局正则 添加|删除 <表达式>；添加可带 {COMMAND_USAGE}", False)
         if len(parts) < 3 or not parts[2].strip():
-            return f"请提供要{action}的规则内容。"
+            return CommandResult(f"请提供要{action}的规则内容。", False)
         try:
             if rule_type == "regex" and parts[2].startswith("--json "):
                 pattern, rule_behavior = _parse_regex_json(parts[2], action)
@@ -446,13 +454,13 @@ class WordFilterPlugin(Star):
                 )
                 self._save_settings(settings)
         except ValueError as error:
-            return str(error)
+            return CommandResult(str(error), False)
         behavior_info = (
             _format_rule_behavior({"behavior": rule_behavior})
             if action == "添加"
             else ""
         )
-        return f"已{action}全局屏蔽规则。{behavior_info}{merge_info}"
+        return CommandResult(f"已{action}全局屏蔽规则。{behavior_info}{merge_info}", True)
 
     @staticmethod
     def _build_source_archive(plugin_root: Path) -> bytes:
@@ -478,6 +486,50 @@ class WordFilterPlugin(Star):
             headers={"Content-Disposition": f'attachment; filename="{PLUGIN_NAME}-source.zip"'},
         )
 
+    async def save_rule_behavior(self):
+        payload = await request.json(default=None)
+        if not isinstance(payload, dict) or "behavior" not in payload:
+            return error_response("请提供规则 ID 和行为配置", status_code=400)
+        try:
+            async with self._settings_lock:
+                settings = set_rule_behavior(
+                    self.settings, payload.get("id"), payload["behavior"]
+                )
+                self._save_settings(settings)
+        except ValueError as error:
+            return error_response(str(error), status_code=400)
+        return json_response({"saved": True})
+
+    async def add_rule(self):
+        payload = await request.json(default=None)
+        if not isinstance(payload, dict):
+            return error_response("规则内容必须是 JSON 对象", status_code=400)
+        try:
+            scope = payload.get("scope")
+            rule_type = payload.get("type")
+            pattern = payload.get("pattern")
+            if scope == "session":
+                if rule_type != "simple":
+                    raise ValueError("群会话规则只支持简单屏蔽词")
+                identifiers = [payload.get(key) for key in ("platform", "bot_id", "group_id")]
+                if not all(isinstance(value, str) and value.strip() for value in identifiers):
+                    raise ValueError("请填写平台名、机器人 ID 和群号")
+                session_key = make_group_session_key(*(value.strip() for value in identifiers))
+            elif scope != "global":
+                raise ValueError("规则作用域无效")
+
+            async with self._settings_lock:
+                if scope == "global":
+                    settings = add_global_rule(self.settings, pattern, rule_type)
+                    merge_info = _format_merged_session_rules(self.settings, settings)
+                else:
+                    settings = add_session_word(self.settings, session_key, pattern)
+                    merge_info = ""
+                self._save_settings(settings)
+        except ValueError as error:
+            return error_response(str(error), status_code=400)
+        return json_response({"saved": True, "settings": settings, "merge_info": merge_info})
+
     async def save_rules(self):
         payload = await request.json(default=None)
         if not isinstance(payload, dict):
@@ -500,7 +552,6 @@ class WordFilterPlugin(Star):
                             "behavior", self.settings["behavior"]
                         ),
                     },
-                    check_global_duplicates=True,
                 )
                 self._save_settings(settings)
         except ValueError as error:
@@ -519,12 +570,12 @@ class WordFilterPlugin(Star):
             str(event.message_obj.self_id),
             str(group_id),
         )
-        command_reply = await self._process_group_command(
+        command_result = await self._process_group_command(
             event, event.message_str or "", session_key
         )
-        if command_reply is not None:
+        if command_result is not None and command_result.succeeded:
             event.stop_event()
-            yield event.plain_result(command_reply)
+            yield event.plain_result(command_result.reply)
             return
 
         result = self._get_matcher(session_key).find_match(event.message_str or "")
@@ -549,6 +600,13 @@ class WordFilterPlugin(Star):
                 "mute_duration", self.settings["behavior"]["mute_duration"]
             )
             if mode == "reply":
-                yield event.plain_result(self.settings["behavior"]["reply"])
+                yield event.plain_result(
+                    rule_behavior.get("reply", self.settings["behavior"]["reply"])
+                )
             elif mode != "silent":
                 await self._execute_behavior_actions(event, mode, mute_duration)
+            return
+
+        if command_result is not None:
+            event.stop_event()
+            yield event.plain_result(command_result.reply)

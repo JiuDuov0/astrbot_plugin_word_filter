@@ -9,9 +9,11 @@ from word_filter import (
     add_session_word,
     make_group_session_key,
     normalize_settings,
+    remove_global_rule,
     remove_global_word,
     remove_session_word,
     set_rule_behavior,
+    update_rule,
 )
 
 
@@ -376,7 +378,7 @@ class RuleMatcherTests(unittest.TestCase):
             self.assertEqual(matched["behavior"]["mode"], "silent")
         self.assertNotIn("group-b", remove_global_word(updated, "广告")["session_rules"])
 
-    def test_global_merge_respects_case_and_existing_regex_duplicate_keys(self):
+    def test_global_merge_respects_case(self):
         for case_sensitive in (False, True):
             settings = normalize_settings({
                 "case_sensitive": case_sensitive,
@@ -388,10 +390,54 @@ class RuleMatcherTests(unittest.TestCase):
             updated = add_global_word(settings, "BLOCKED")
             self.assertNotIn("group-b", updated["session_rules"])
             self.assertEqual("group-a" in updated["session_rules"], case_sensitive)
-        settings = add_session_word(normalize_settings({}), "group", "regex")
-        updated = add_global_rule(settings, "regex", "regex")
-        self.assertEqual(updated["session_rules"], {})
-        self.assertEqual(updated["global_rules"][0]["type"], "regex")
+
+    def test_regex_and_simple_rules_with_same_pattern_are_distinct(self):
+        for case_sensitive in (False, True):
+            for automaton in (False, True):
+                with self.subTest(case_sensitive=case_sensitive, automaton=automaton):
+                    settings = normalize_settings({
+                        "case_sensitive": case_sensitive, "use_ac_automaton": automaton,
+                        "session_rules": {"group": [{"id": "local", "type": "simple", "pattern": "^foo$"}]},
+                    })
+                    updated = add_global_rule(settings, "^foo$", "regex")
+                    self.assertEqual(updated["session_rules"], settings["session_rules"])
+                    matcher = RuleMatcher(updated, updated["session_rules"]["group"])
+                    self.assertEqual(matcher.find_match("x^foo$y").matched_rule["id"], "local")
+                    self.assertEqual(matcher.find_match("foo").matched_rule["type"], "regex")
+                    updated = add_global_word(normalize_settings({}), "^foo$")
+                    updated = add_global_rule(updated, "^foo$", "regex")
+                    self.assertEqual(len(normalize_settings(updated)["global_rules"]), 2)
+                    with self.assertRaisesRegex(ValueError, "已存在"):
+                        add_global_rule(updated, "^foo$", "regex")
+                    self.assertEqual(remove_global_rule(updated, "^foo$", "regex")["global_rules"][0]["type"], "simple")
+                    self.assertEqual(remove_global_word(updated, "^foo$")["global_rules"][0]["type"], "regex")
+                    self.assertEqual(add_session_word(add_global_rule(normalize_settings({}), "^foo$", "regex"), "group", "^foo$")["session_rules"]["group"][0]["type"], "simple")
+
+    def test_update_preserves_other_rules_and_rejects_conflicts(self):
+        settings = normalize_settings({
+            "global_rules": [
+                {"id": "first", "type": "regex", "pattern": "local"},
+                {"id": "second", "type": "simple", "pattern": "other"},
+            ],
+            "session_rules": {
+                "group-a": [{"id": "a", "type": "simple", "pattern": "local", "behavior": {"mode": "kick"}}],
+                "group-b": [{"id": "b", "type": "simple", "pattern": "local"}],
+            },
+        })
+        updated = update_rule(settings, "first", "local", "regex", {"mode": "mute"})
+        self.assertEqual(updated["session_rules"], settings["session_rules"])
+        self.assertEqual([rule["id"] for rule in updated["global_rules"]], ["first", "second"])
+        self.assertEqual(updated["global_rules"][0]["behavior"], {"mode": "mute"})
+        with self.assertRaisesRegex(ValueError, "重复"):
+            update_rule(settings, "first", "local", "simple", None)
+        with self.assertRaisesRegex(ValueError, "重复"):
+            update_rule(settings, "first", "other", "simple", None)
+        with self.assertRaisesRegex(ValueError, "重复"):
+            update_rule(settings, "a", "other", "simple", None)
+        self.assertEqual(settings["session_rules"]["group-a"][0]["behavior"], {"mode": "kick"})
+        updated = update_rule(settings, "a", " changed ", "simple", None)
+        self.assertEqual(updated["session_rules"]["group-a"][0], {"id": "a", "type": "simple", "pattern": "changed"})
+        self.assertEqual(updated["session_rules"]["group-b"], settings["session_rules"]["group-b"])
 
     def test_global_merge_applies_limit_after_removing_duplicates(self):
         settings = normalize_settings({"session_rules": {

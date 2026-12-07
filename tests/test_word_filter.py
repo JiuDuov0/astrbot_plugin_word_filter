@@ -11,6 +11,7 @@ from word_filter import (
     normalize_settings,
     remove_global_word,
     remove_session_word,
+    set_rule_behavior,
 )
 
 
@@ -19,7 +20,7 @@ class RuleMatcherTests(unittest.TestCase):
         return RuleMatcher(
             normalize_settings(
                 {
-                    "rules": rules,
+                    "global_rules": rules,
                     "case_sensitive": case_sensitive,
                     "use_ac_automaton": use_ac_automaton,
                     "behavior": {"mode": "silent", "reply": ""},
@@ -98,17 +99,15 @@ class RuleMatcherTests(unittest.TestCase):
         first.search.assert_called_once()
         self.assertEqual(result.timed_out_patterns, ("second", "third"))
 
-    def test_global_duplicates_validation_allows_legacy_load_and_cleanup(self):
+    def test_global_duplicates_are_rejected_after_case_change(self):
         settings = normalize_settings({"case_sensitive": True, "global_rules": [
             {"type": "simple", "pattern": "abc"},
             {"type": "simple", "pattern": "ABC"},
         ]})
         with self.assertRaisesRegex(ValueError, "全局规则.*重复"):
-            normalize_settings({**settings, "case_sensitive": False}, check_global_duplicates=True)
-        legacy = normalize_settings({**settings, "case_sensitive": False})
-        self.assertEqual(len(legacy["global_rules"]), 2)
-        repaired = remove_global_word(legacy, "abc")
-        self.assertEqual(normalize_settings(repaired, check_global_duplicates=True)["global_rules"], [])
+            normalize_settings({**settings, "case_sensitive": False})
+        repaired = remove_global_word(settings, "abc")
+        self.assertEqual(len(normalize_settings({**repaired, "case_sensitive": False})["global_rules"]), 1)
 
     def test_case_change_reports_conflicting_session(self):
         settings = normalize_settings({
@@ -155,6 +154,45 @@ class RuleMatcherTests(unittest.TestCase):
                 normalize_settings({}), "blocked", behavior={"mode": "reply"}
             )
 
+    def test_rule_specific_reply_is_independent_and_validated(self):
+        settings = add_global_rule(
+            normalize_settings({}), "blocked", behavior={"mode": "reply", "reply": "独立提示"}
+        )
+        rule = settings["global_rules"][0]
+        self.assertEqual(rule["behavior"]["reply"], "独立提示")
+        self.assertEqual(settings["behavior"]["reply"], "")
+        for reply in ("", "  ", "x" * 1001, None):
+            with self.subTest(reply=reply):
+                with self.assertRaisesRegex(ValueError, "单条提示内容"):
+                    set_rule_behavior(settings, rule["id"], {"mode": "reply", "reply": reply})
+        with self.assertRaisesRegex(ValueError, "只有回复行为"):
+            set_rule_behavior(settings, rule["id"], {"mode": "kick", "reply": "提示"})
+        with self.assertRaisesRegex(ValueError, "请先设置全局提示内容"):
+            set_rule_behavior(settings, rule["id"], {"mode": "reply"})
+
+    def test_set_rule_behavior_updates_only_selected_rule_and_supports_inheritance(self):
+        settings = normalize_settings({
+            "behavior": {"mode": "kick"},
+            "global_rules": [
+                {"id": "simple", "type": "simple", "pattern": "bad"},
+                {"id": "regex", "type": "regex", "pattern": r"spam\d+"},
+            ],
+            "session_rules": {"group": [{"id": "session", "type": "simple", "pattern": "local"}]},
+        })
+        updated = set_rule_behavior(settings, "regex", {"mode": "mute", "mute_duration": 90})
+        updated = set_rule_behavior(updated, "session", {"mode": "reply", "reply": "群提示"})
+        self.assertNotIn("behavior", settings["global_rules"][1])
+        self.assertNotIn("behavior", updated["global_rules"][0])
+        self.assertEqual(updated["global_rules"][1]["behavior"], {"mode": "mute", "mute_duration": 90})
+        self.assertEqual(updated["session_rules"]["group"][0]["behavior"]["reply"], "群提示")
+        inherited = set_rule_behavior(updated, "regex", None)
+        self.assertNotIn("behavior", inherited["global_rules"][1])
+        self.assertEqual(inherited["behavior"]["mode"], "kick")
+        with self.assertRaisesRegex(ValueError, "未找到"):
+            set_rule_behavior(settings, "missing", {"mode": "silent"})
+        with self.assertRaisesRegex(ValueError, "ID 无效"):
+            set_rule_behavior(settings, None, {"mode": "silent"})
+
     def test_automaton_building_follows_manual_toggle(self):
         rules = [{"type": "simple", "pattern": "blocked"}]
         enabled = self.make_matcher(rules, use_ac_automaton=True)
@@ -163,6 +201,10 @@ class RuleMatcherTests(unittest.TestCase):
         self.assertIsNone(disabled._automaton)
         self.assertIsNotNone(enabled.find_match("blocked").matched_rule)
         self.assertIsNotNone(disabled.find_match("blocked").matched_rule)
+
+    def test_automaton_is_disabled_by_default_but_explicit_setting_is_preserved(self):
+        self.assertFalse(normalize_settings({})["use_ac_automaton"])
+        self.assertTrue(normalize_settings({"use_ac_automaton": True})["use_ac_automaton"])
 
     def test_automaton_finds_suffix_and_overlapping_rules(self):
         rules = [
@@ -182,6 +224,7 @@ class RuleMatcherTests(unittest.TestCase):
         for patterns, message in cases:
             with self.subTest(patterns=patterns):
                 settings = normalize_settings({
+                    "use_ac_automaton": True,
                     "global_rules": [
                         {"type": "simple", "pattern": patterns[0],
                          "behavior": {"mode": "kick"}},
@@ -218,6 +261,7 @@ class RuleMatcherTests(unittest.TestCase):
                 {"type": "simple", "pattern": first},
                 {"type": "simple", "pattern": second},
             ]})
+            settings["use_ac_automaton"] = True
             automaton = RuleMatcher(settings)
             settings["use_ac_automaton"] = False
             sequential = RuleMatcher(settings)
@@ -249,7 +293,7 @@ class RuleMatcherTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "提示内容不能为空"):
             normalize_settings(
                 {
-                    "rules": [],
+                    "global_rules": [],
                     "behavior": {"mode": "reply", "reply": "  "},
                 }
             )
@@ -286,14 +330,13 @@ class RuleMatcherTests(unittest.TestCase):
 
     def test_malformed_rule_type_returns_validation_error(self):
         with self.assertRaisesRegex(ValueError, "作用域不支持"):
-            normalize_settings({"rules": [{"type": [], "pattern": "x"}]})
+            normalize_settings({"global_rules": [{"type": [], "pattern": "x"}]})
 
-    def test_legacy_rules_migrate_to_global_scope(self):
-        settings = normalize_settings(
-            {"rules": [{"type": "simple", "pattern": "legacy"}]}
-        )
-        self.assertEqual(settings["global_rules"][0]["pattern"], "legacy")
-        self.assertEqual(settings["session_rules"], {})
+    def test_unknown_settings_fields_are_rejected(self):
+        for field in ("rules", "blocked_words", "unexpected"):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, "不支持的字段"):
+                    normalize_settings({field: []})
 
     def test_session_rules_are_isolated_by_group_and_bot(self):
         first = make_group_session_key("onebot", "bot-a", "group-1")

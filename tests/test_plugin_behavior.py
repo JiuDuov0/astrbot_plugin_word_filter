@@ -18,7 +18,6 @@ def load_plugin():
     package = types.ModuleType(package_name)
     package.__path__ = [str(Path(__file__).resolve().parents[1])]
     api = types.ModuleType("astrbot.api")
-    api.AstrBotConfig = object
     api.logger = Mock()
     event = types.ModuleType("astrbot.api.event")
     event.AstrMessageEvent = object
@@ -28,7 +27,13 @@ def load_plugin():
         EventMessageType=types.SimpleNamespace(ALL=object()),
     )
     star = types.ModuleType("astrbot.api.star")
-    star.Context = star.Star = object
+    star.Context = object
+
+    class FakeStar:
+        def __init__(self, context):
+            self.context = context
+
+    star.Star = FakeStar
     util = types.ModuleType("astrbot.api.util")
     util.get_astrbot_plugin_data_path = lambda: None
     web = types.ModuleType("astrbot.api.web")
@@ -75,8 +80,36 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._settings_lock = asyncio.Lock()
         self.plugin._matcher_cache = OrderedDict()
         self.plugin._timed_out_patterns = set()
+        self.plugin._reported_action_failures = set()
         self.plugin._write_settings = Mock()
         self.session = self.module.make_group_session_key("aiocqhttp", "bot", "group")
+
+    async def test_first_start_creates_default_settings_and_reloads_rules(self):
+        context = types.SimpleNamespace(register_web_api=Mock())
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(self.module, "get_astrbot_plugin_data_path", return_value=directory):
+                plugin = self.module.WordFilterPlugin(context)
+                self.assertEqual(plugin.settings, self.module.normalize_settings({}))
+                self.assertTrue(plugin.rules_path.is_file())
+                self.assertEqual(context.register_web_api.call_count, 5)
+                self.assertFalse(plugin.settings["use_ac_automaton"])
+                self.assertIn(f"/{self.module.PLUGIN_NAME}/rules/add", [call.args[0] for call in context.register_web_api.call_args_list])
+                settings = self.module.add_global_rule(plugin.settings, "word")
+                plugin._save_settings(settings)
+                reloaded = self.module.WordFilterPlugin(context)
+                self.assertEqual(reloaded.settings, settings)
+
+    async def test_unsupported_settings_fail_without_rewriting_file(self):
+        context = types.SimpleNamespace(register_web_api=Mock())
+        with tempfile.TemporaryDirectory() as directory:
+            rules_path = Path(directory) / self.module.PLUGIN_NAME / "rules.json"
+            rules_path.parent.mkdir()
+            contents = json.dumps({"rules": [{"type": "simple", "pattern": "word"}]})
+            rules_path.write_text(contents, encoding="utf-8")
+            with patch.object(self.module, "get_astrbot_plugin_data_path", return_value=directory):
+                with self.assertRaisesRegex(ValueError, "不支持的字段"):
+                    self.module.WordFilterPlugin(context)
+            self.assertEqual(rules_path.read_text(encoding="utf-8"), contents)
 
     async def test_session_command_permissions_and_default_behavior(self):
         for role, admin in [("owner", False), ("admin", False), ("member", True)]:
@@ -86,19 +119,22 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.plugin._process_group_command(
                     event, f"/屏蔽词 添加 {word} --行为 禁言 --秒 60", self.session
                 )
-                self.assertIn("已添加", result)
+                self.assertTrue(result.succeeded)
+                self.assertIn("已添加", result.reply)
                 rule = self.plugin.settings["session_rules"][self.session][-1]
                 self.assertEqual(rule["behavior"], {"mode": "mute", "mute_duration": 60})
         result = await self.plugin._process_group_command(
             FakeEvent("owner"), "/屏蔽词 添加 default", self.session
         )
-        self.assertIn("已添加", result)
+        self.assertTrue(result.succeeded)
+        self.assertIn("已添加", result.reply)
         self.assertEqual(self.plugin.settings["session_rules"][self.session][-1]["behavior"], {"mode": "silent"})
         for action in ("添加 blocked", "删除 default"):
             result = await self.plugin._process_group_command(
                 FakeEvent("member"), f"/屏蔽词 {action}", self.session
             )
-            self.assertIn("权限不足", result)
+            self.assertFalse(result.succeeded)
+            self.assertIn("权限不足", result.reply)
         self.assertEqual(len(self.plugin.settings["session_rules"][self.session]), 4)
 
     async def test_tool_checks_session_permissions(self):
@@ -134,7 +170,8 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 )
                 tool = await self.plugin.llm_add_session_word(event, f"tool-{index}")
                 expected = "已添加" if allowed else "权限不足"
-                self.assertIn(expected, command)
+                self.assertEqual(command.succeeded, allowed)
+                self.assertIn(expected, command.reply)
                 self.assertIn(expected, tool)
         self.assertEqual(len(self.plugin.settings["session_rules"][self.session]), 6)
 
@@ -157,6 +194,111 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([result async for result in self.plugin.filter_blocked_words(event)], [])
         self.plugin._execute_behavior_actions.assert_awaited_once_with(event, "mute", 60)
 
+    async def test_rejected_commands_are_filtered_before_error_reply(self):
+        cases = [
+            (FakeEvent("member"), "/屏蔽词 添加 广告"),
+            (FakeEvent("member"), "/全局屏蔽词 添加 广告"),
+            (FakeEvent("owner"), "/屏蔽词 未知 广告"),
+            (FakeEvent("owner"), "/屏蔽词 添加 广告 --行为 未知"),
+            (FakeEvent("owner"), "/屏蔽词 删除 广告"),
+            (FakeEvent("owner"), "/屏蔽词 列表 广告"),
+            (FakeEvent(admin=True), "/全局正则 添加 广告("),
+            (FakeEvent(admin=True), "/全局正则 列表 广告"),
+        ]
+        for event, text in cases:
+            with self.subTest(text=text):
+                self.plugin.settings = self.module.normalize_settings({
+                    "global_rules": [{"type": "simple", "pattern": "广告",
+                                      "behavior": {"mode": "mute", "mute_duration": 60}}],
+                })
+                self.plugin._matcher_cache.clear()
+                self.plugin._execute_behavior_actions = AsyncMock()
+                event.message_str = text
+                event.plain_result = lambda value: value
+                replies = [item async for item in self.plugin.filter_blocked_words(event)]
+                self.assertEqual(replies, [])
+                event.stop_event.assert_called_once()
+                self.plugin._execute_behavior_actions.assert_awaited_once_with(event, "mute", 60)
+                self.assertEqual(len(self.plugin.settings["global_rules"]), 1)
+                self.assertEqual(self.plugin.settings["session_rules"], {})
+
+    async def test_rejected_command_match_uses_configured_behavior(self):
+        for mode in ("silent", "reply", "recall", "kick"):
+            with self.subTest(mode=mode):
+                self.plugin.settings = self.module.normalize_settings({
+                    "global_rules": [{"type": "simple", "pattern": "广告", "behavior": {"mode": mode}}],
+                    "behavior": {"reply": "过滤提示"},
+                })
+                self.plugin._matcher_cache.clear()
+                self.plugin._execute_behavior_actions = AsyncMock()
+                event = FakeEvent("member")
+                event.message_str = "/屏蔽词 添加 广告"
+                event.plain_result = lambda value: value
+                replies = [item async for item in self.plugin.filter_blocked_words(event)]
+                self.assertEqual(replies, ["过滤提示"] if mode == "reply" else [])
+                event.stop_event.assert_called_once()
+                if mode in {"recall", "kick"}:
+                    self.plugin._execute_behavior_actions.assert_awaited_once_with(event, mode, 600)
+                else:
+                    self.plugin._execute_behavior_actions.assert_not_awaited()
+
+    async def test_rejected_command_without_match_still_reports_error(self):
+        event = FakeEvent("member")
+        event.message_str = "/屏蔽词 添加 safe"
+        event.plain_result = lambda value: value
+        replies = [item async for item in self.plugin.filter_blocked_words(event)]
+        self.assertIn("权限不足", replies[0])
+        event.stop_event.assert_called_once()
+
+    async def test_rejected_command_executes_onebot_group_actions(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"type": "simple", "pattern": "广告",
+                              "behavior": {"mode": "recall_mute_kick", "mute_duration": 60}}],
+        })
+        event = FakeEvent("member")
+        event.message_str = "/屏蔽词 添加 广告"
+        event.message_obj.message_id = "123"
+        event.get_sender_id = lambda: "user"
+        event.bot = types.SimpleNamespace(call_action=AsyncMock(return_value={"status": "ok", "retcode": 0}))
+        event.plain_result = lambda value: value
+        self.assertEqual([item async for item in self.plugin.filter_blocked_words(event)], [])
+        self.assertEqual(event.bot.call_action.await_count, 3)
+        self.assertEqual(event.bot.call_action.await_args_list, [
+            unittest.mock.call("delete_msg", message_id="123"),
+            unittest.mock.call("set_group_ban", group_id="group", user_id="user", duration=60),
+            unittest.mock.call("set_group_kick", group_id="group", user_id="user"),
+        ])
+
+    async def test_successful_command_is_exempt_even_when_it_matches(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"type": "simple", "pattern": "广告", "behavior": {"mode": "kick"}}],
+        })
+        self.plugin._execute_behavior_actions = AsyncMock()
+        event = FakeEvent("owner")
+        event.message_str = "/屏蔽词 添加 新广告"
+        event.plain_result = lambda value: value
+        replies = [item async for item in self.plugin.filter_blocked_words(event)]
+        self.assertIn("已添加", replies[0])
+        self.assertEqual(self.plugin.settings["session_rules"][self.session][0]["pattern"], "新广告")
+        event.stop_event.assert_called_once()
+        self.plugin._execute_behavior_actions.assert_not_awaited()
+
+    async def test_valid_list_command_is_exempt(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"type": "simple", "pattern": "列表", "behavior": {"mode": "kick"}}],
+        })
+        self.plugin._execute_behavior_actions = AsyncMock()
+        for event, text in [(FakeEvent("member"), "/屏蔽词 列表"),
+                            (FakeEvent(admin=True), "/全局正则 列表")]:
+            with self.subTest(text=text):
+                event.message_str = text
+                event.plain_result = lambda value: value
+                replies = [item async for item in self.plugin.filter_blocked_words(event)]
+                self.assertEqual(len(replies), 1)
+                self.assertIn("屏蔽", replies[0])
+                event.stop_event.assert_called_once()
+        self.plugin._execute_behavior_actions.assert_not_awaited()
+
     async def test_session_changes_only_invalidate_that_group(self):
         first = self.plugin._get_matcher(self.session)
         other = self.plugin._get_matcher("other")
@@ -170,7 +312,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.plugin._get_matcher(self.session).find_match("test").matched_rule)
 
     async def test_global_and_matching_changes_invalidate_all_groups(self):
-        for key, value in [("case_sensitive", True), ("use_ac_automaton", False), ("regex_timeout_ms", 100)]:
+        for key, value in [("case_sensitive", True), ("use_ac_automaton", True), ("regex_timeout_ms", 100)]:
             with self.subTest(key=key):
                 self.plugin._get_matcher(self.session)
                 self.plugin._get_matcher("other")
@@ -199,7 +341,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             result = await self.plugin._process_group_command(
                 FakeEvent(admin=True), "/全局屏蔽词 添加 广告 --行为 静默", self.session
             )
-            self.assertIn("已合并 2 条", result)
+            self.assertIn("已合并 2 条", result.reply)
             self.assertEqual(len(self.plugin._matcher_cache), 0)
             saved = json.loads(self.plugin.rules_path.read_text(encoding="utf-8"))
             self.assertEqual(saved, self.plugin.settings)
@@ -221,18 +363,206 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已合并 1 条", result)
         self.assertNotIn(self.session, self.plugin.settings["session_rules"])
 
-    async def test_behavior_only_change_keeps_matchers_and_legacy_inheritance(self):
+    async def test_add_rule_api_persists_session_and_global_rules(self):
+        self.module.json_response = lambda data: data
+        self.module.error_response = lambda message, status_code: {"error": message, "status": status_code}
+        self.module.request.json = AsyncMock(return_value={
+            "scope": "session", "type": "simple", "pattern": "广告",
+            "platform": " aiocqhttp ", "bot_id": " bot ", "group_id": " group ",
+        })
+        first = self.plugin._get_matcher(self.session)
+        other = self.plugin._get_matcher("other")
+        with tempfile.TemporaryDirectory() as directory:
+            self.plugin.rules_path = Path(directory) / "rules.json"
+            self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
+            result = await self.plugin.add_rule()
+            self.assertTrue(result["saved"])
+            self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
+            self.assertEqual(self.plugin.settings["session_rules"][self.session][0]["behavior"], {"mode": "silent"})
+            self.assertIsNot(self.plugin._get_matcher(self.session), first)
+            self.assertIs(self.plugin._get_matcher("other"), other)
+            self.assertIsNotNone(self.plugin._get_matcher(self.session).find_match("广告").matched_rule)
+            self.assertIsNone(self.plugin._get_matcher("other").find_match("广告").matched_rule)
+            event = FakeEvent("member")
+            event.message_str = "广告"
+            event.plain_result = lambda value: value
+            self.assertEqual([item async for item in self.plugin.filter_blocked_words(event)], [])
+            event.stop_event.assert_called_once()
+            another_group = FakeEvent("member", group="other-group")
+            another_group.message_str = "广告"
+            self.assertEqual([item async for item in self.plugin.filter_blocked_words(another_group)], [])
+            another_group.stop_event.assert_not_called()
+
+            self.module.request.json.return_value = {"scope": "global", "type": "simple", "pattern": "广告"}
+            result = await self.plugin.add_rule()
+            self.assertIn("已合并 1 条", result["merge_info"])
+            self.assertNotIn(self.session, result["settings"]["session_rules"])
+            self.assertEqual(len(self.plugin._matcher_cache), 0)
+            self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
+
+            self.module.request.json.return_value = {"scope": "global", "type": "regex", "pattern": " foo "}
+            result = await self.plugin.add_rule()
+            self.assertEqual(result["settings"]["global_rules"][-1]["pattern"], " foo ")
+            self.assertIsNotNone(self.plugin._get_matcher(self.session).find_match("x foo y").matched_rule)
+            self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
+
+    async def test_add_rule_api_rejects_bad_requests_without_changes(self):
+        self.module.error_response = lambda message, status_code: {"error": message, "status": status_code}
+        before = self.plugin.settings
+        for payload in (
+            None, {}, {"scope": "other"},
+            {"scope": "global", "type": "simple", "pattern": " "},
+            {"scope": "global", "type": "regex", "pattern": "("},
+            {"scope": "global", "type": [], "pattern": "word"},
+            {"scope": "session", "type": "regex", "pattern": "word"},
+            {"scope": "session", "type": "simple", "pattern": "word", "platform": "aiocqhttp", "bot_id": 1, "group_id": "group"},
+            {"scope": "session", "type": "simple", "pattern": "word", "platform": "aiocqhttp", "bot_id": "bot", "group_id": " "},
+        ):
+            with self.subTest(payload=payload):
+                self.module.request.json = AsyncMock(return_value=payload)
+                self.assertEqual((await self.plugin.add_rule())["status"], 400)
+                self.assertIs(self.plugin.settings, before)
+                self.plugin._write_settings.assert_not_called()
+
+    async def test_add_rule_api_serializes_updates_and_preserves_state_on_failure(self):
+        self.module.json_response = lambda data: data
+        self.module.error_response = lambda message, status_code: {"error": message, "status": status_code}
+        self.module.request.json = AsyncMock(side_effect=[
+            {"scope": "global", "type": "simple", "pattern": "one"},
+            {"scope": "global", "type": "simple", "pattern": "two"},
+            {"scope": "global", "type": "simple", "pattern": "one"},
+            {"scope": "global", "type": "simple", "pattern": "three"},
+        ])
+        results = await asyncio.gather(self.plugin.add_rule(), self.plugin.add_rule())
+        self.assertTrue(all(result["saved"] for result in results))
+        self.assertEqual([rule["pattern"] for rule in self.plugin.settings["global_rules"]], ["one", "two"])
+        self.assertEqual((await self.plugin.add_rule())["status"], 400)
+        before = self.plugin.settings
+        matcher = self.plugin._get_matcher(self.session)
+        self.plugin._write_settings.side_effect = OSError("write failed")
+        with self.assertRaises(OSError):
+            await self.plugin.add_rule()
+        self.assertIs(self.plugin.settings, before)
+        self.assertIs(self.plugin._get_matcher(self.session), matcher)
+
+    async def test_behavior_only_change_keeps_matchers_and_inheritance(self):
         self.plugin.settings = self.module.normalize_settings({
-            "global_rules": [{"type": "simple", "pattern": "legacy"}],
+            "global_rules": [{"type": "simple", "pattern": "inherited"}],
             "behavior": {"mode": "kick"},
         })
         matcher = self.plugin._get_matcher(self.session)
-        self.assertNotIn("behavior", matcher.find_match("legacy").matched_rule)
+        self.assertNotIn("behavior", matcher.find_match("inherited").matched_rule)
         self.plugin._save_settings(self.module.normalize_settings({
             **self.plugin.settings, "behavior": {"mode": "silent"},
         }))
         self.assertIs(self.plugin._get_matcher(self.session), matcher)
         self.assertEqual(self.plugin.settings["behavior"]["mode"], "silent")
+
+    async def test_rule_behavior_api_persists_and_updates_only_relevant_caches(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "behavior": {"mode": "silent", "reply": "全局提示"},
+            "global_rules": [
+                {"id": "simple", "type": "simple", "pattern": "bad"},
+                {"id": "regex", "type": "regex", "pattern": r"spam\d+"},
+            ],
+            "session_rules": {self.session: [{"id": "session", "type": "simple", "pattern": "local"}]},
+        })
+        self.module.json_response = lambda data: data
+        self.module.error_response = lambda message, status_code: {"error": message, "status": status_code}
+        self.plugin._get_matcher(self.session)
+        other = self.plugin._get_matcher("other")
+        self.module.request.json = AsyncMock(return_value={
+            "id": "session", "behavior": {"mode": "reply", "reply": "群独立提示"},
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            self.plugin.rules_path = Path(directory) / "rules.json"
+            self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
+            self.assertEqual(await self.plugin.save_rule_behavior(), {"saved": True})
+            self.assertIs(self.plugin._get_matcher("other"), other)
+            self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
+            event = FakeEvent("member")
+            event.message_str = "local"
+            event.plain_result = lambda value: value
+            self.assertEqual([item async for item in self.plugin.filter_blocked_words(event)], ["群独立提示"])
+
+            self.module.request.json.return_value = {
+                "id": "regex", "behavior": {"mode": "reply", "reply": "正则独立提示"},
+            }
+            self.assertEqual(await self.plugin.save_rule_behavior(), {"saved": True})
+            self.assertEqual(len(self.plugin._matcher_cache), 0)
+            event.message_str = "spam123"
+            self.assertEqual([item async for item in self.plugin.filter_blocked_words(event)], ["正则独立提示"])
+            self.assertNotIn("behavior", self.plugin.settings["global_rules"][0])
+            self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
+
+            self.module.request.json.return_value = {"id": "regex", "behavior": None}
+            self.assertEqual(await self.plugin.save_rule_behavior(), {"saved": True})
+            self.assertNotIn("behavior", self.plugin.settings["global_rules"][1])
+            self.assertEqual([item async for item in self.plugin.filter_blocked_words(event)], [])
+
+            self.module.request.json.return_value = {
+                "id": "simple", "behavior": {"mode": "mute", "mute_duration": 45},
+            }
+            self.assertEqual(await self.plugin.save_rule_behavior(), {"saved": True})
+            self.plugin._execute_behavior_actions = AsyncMock()
+            event.message_str = "bad"
+            self.assertEqual([item async for item in self.plugin.filter_blocked_words(event)], [])
+            self.plugin._execute_behavior_actions.assert_awaited_once_with(event, "mute", 45)
+            self.assertEqual(self.plugin.settings["session_rules"][self.session][0]["behavior"]["reply"], "群独立提示")
+
+    async def test_global_settings_update_preserves_independent_and_inherited_replies(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "behavior": {"mode": "silent", "reply": "旧全局提示"},
+            "global_rules": [
+                {"id": "one", "type": "simple", "pattern": "one",
+                 "behavior": {"mode": "reply", "reply": "独立提示"}},
+                {"id": "two", "type": "simple", "pattern": "two",
+                 "behavior": {"mode": "reply"}},
+            ],
+        })
+        self.module.json_response = lambda data: data
+        self.module.request.json = AsyncMock(return_value={
+            "behavior": {"mode": "silent", "reply": "新全局提示", "mute_duration": 600},
+        })
+        self.assertTrue((await self.plugin.save_rules())["saved"])
+        event = FakeEvent("member")
+        event.plain_result = lambda value: value
+        for message, expected in [("one", "独立提示"), ("two", "新全局提示")]:
+            event.message_str = message
+            self.assertEqual([item async for item in self.plugin.filter_blocked_words(event)], [expected])
+
+    async def test_rule_behavior_api_rejects_bad_or_stale_requests_without_changes(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"id": "simple", "type": "simple", "pattern": "bad"}],
+        })
+        self.module.error_response = lambda message, status_code: {"error": message, "status": status_code}
+        before = self.plugin.settings
+        for payload in (None, {}, {"id": "missing", "behavior": {"mode": "silent"}},
+                        {"id": "simple", "behavior": {"mode": "mute", "mute_duration": 0}},
+                        {"id": "simple", "behavior": {"mode": "reply"}}):
+            with self.subTest(payload=payload):
+                self.module.request.json = AsyncMock(return_value=payload)
+                result = await self.plugin.save_rule_behavior()
+                self.assertEqual(result["status"], 400)
+                self.assertIs(self.plugin.settings, before)
+                self.plugin._write_settings.assert_not_called()
+
+    async def test_rule_behavior_updates_do_not_overwrite_concurrent_updates(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [
+                {"id": "one", "type": "simple", "pattern": "one"},
+                {"id": "two", "type": "regex", "pattern": "two.*"},
+            ],
+        })
+        self.module.json_response = lambda data: data
+        self.module.request.json = AsyncMock(side_effect=[
+            {"id": "one", "behavior": {"mode": "kick"}},
+            {"id": "two", "behavior": {"mode": "mute", "mute_duration": 60}},
+        ])
+        results = await asyncio.gather(self.plugin.save_rule_behavior(), self.plugin.save_rule_behavior())
+        self.assertEqual(results, [{"saved": True}, {"saved": True}])
+        self.assertEqual(self.plugin.settings["global_rules"][0]["behavior"], {"mode": "kick"})
+        self.assertEqual(self.plugin.settings["global_rules"][1]["behavior"]["mute_duration"], 60)
 
     async def test_failed_write_preserves_settings_and_cache(self):
         matcher = self.plugin._get_matcher(self.session)
@@ -246,30 +576,30 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def test_regex_json_preserves_whitespace_for_add_and_delete(self):
         event = FakeEvent(admin=True)
         add = '/全局正则 添加 --json " foo " --行为 禁言 --秒 60'
-        self.assertIn("已添加", await self.plugin._process_group_command(event, add, self.session))
+        self.assertIn("已添加", (await self.plugin._process_group_command(event, add, self.session)).reply)
         rule = self.plugin.settings["global_rules"][0]
         self.assertEqual(rule["pattern"], " foo ")
         self.assertEqual(rule["behavior"], {"mode": "mute", "mute_duration": 60})
         delete = '/全局正则 删除 --json " foo "'
-        self.assertIn("已删除", await self.plugin._process_group_command(event, delete, self.session))
+        self.assertIn("已删除", (await self.plugin._process_group_command(event, delete, self.session)).reply)
         self.assertEqual(self.plugin.settings["global_rules"], [])
-        self.assertIn("JSON", await self.plugin._process_group_command(
+        self.assertIn("JSON", (await self.plugin._process_group_command(
             event, '/全局正则 添加 --json "bad', self.session
-        ))
+        )).reply)
         self.plugin.settings = self.module.normalize_settings({
             "global_rules": [{"type": "regex", "pattern": " foo "}],
         })
-        self.assertIn("已删除", await self.plugin._process_group_command(event, delete, self.session))
+        self.assertIn("已删除", (await self.plugin._process_group_command(event, delete, self.session)).reply)
 
-    async def test_custom_wake_prefix_command_and_legacy_slash(self):
+    async def test_custom_wake_prefix_command_and_slash(self):
         event = FakeEvent("owner")
         event.is_at_or_wake_command = True
-        self.assertIn("已添加", await self.plugin._process_group_command(
+        self.assertIn("已添加", (await self.plugin._process_group_command(
             event, "屏蔽词 添加 word", self.session
-        ))
-        self.assertIn("已删除", await self.plugin._process_group_command(
+        )).reply)
+        self.assertIn("已删除", (await self.plugin._process_group_command(
             event, "/屏蔽词 删除 word", self.session
-        ))
+        )).reply)
         event.is_at_or_wake_command = False
         self.assertIsNone(await self.plugin._process_group_command(
             event, "屏蔽词 添加 word", self.session

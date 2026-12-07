@@ -36,12 +36,18 @@ def _rule_key(rule: dict, case_sensitive: bool) -> str:
     return pattern.casefold()
 
 
-def normalize_settings(payload: object, *, check_global_duplicates: bool = False) -> dict:
+def normalize_settings(payload: object) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("设置内容必须是 JSON 对象")
+    allowed_fields = {
+        "global_rules", "session_rules", "case_sensitive", "use_ac_automaton",
+        "regex_timeout_ms", "behavior",
+    }
+    if any(key not in allowed_fields for key in payload):
+        raise ValueError("设置包含不支持的字段")
 
     case_sensitive = payload.get("case_sensitive", False)
-    use_ac_automaton = payload.get("use_ac_automaton", True)
+    use_ac_automaton = payload.get("use_ac_automaton", False)
     if not isinstance(case_sensitive, bool):
         raise ValueError("区分大小写选项必须为布尔值")
     if not isinstance(use_ac_automaton, bool):
@@ -56,15 +62,14 @@ def normalize_settings(payload: object, *, check_global_duplicates: bool = False
             f"正则匹配时间预算必须是 1 到 {MAX_REGEX_TIMEOUT_MS} 毫秒之间的整数"
         )
 
-    legacy_rules = payload.get("rules", [])
-    global_rules = payload.get("global_rules", legacy_rules)
+    global_rules = payload.get("global_rules", [])
     normalized_global = _normalize_rule_list(
         global_rules, case_sensitive, allow_regex=True
     )
     global_keys = set()
     for rule in normalized_global:
         key = _rule_key(rule, case_sensitive)
-        if check_global_duplicates and key in global_keys:
+        if key in global_keys:
             raise ValueError(
                 f"全局规则 {rule['pattern']!r} 与其他全局规则重复；"
                 "请先使用群聊命令删除冲突规则后再保存设置"
@@ -116,12 +121,13 @@ def normalize_settings(payload: object, *, check_global_duplicates: bool = False
         raise ValueError("选择拦截并提示时，提示内容不能为空")
     if not reply.strip() and any(
         rule.get("behavior", {}).get("mode") == "reply"
+        and "reply" not in rule["behavior"]
         for rule in [
             *normalized_global,
             *(rule for rules in normalized_sessions.values() for rule in rules),
         ]
     ):
-        raise ValueError("单条规则选择回复行为前，请先设置全局提示内容")
+        raise ValueError("单条规则选择回复行为前，请先设置全局提示内容或该规则的独立提示内容")
     if (
         isinstance(mute_duration, bool)
         or not isinstance(mute_duration, int)
@@ -200,6 +206,13 @@ def _normalize_rule_behavior(value: object) -> dict:
         raise ValueError("规则行为配置无效")
 
     normalized = {"mode": mode}
+    if "reply" in value:
+        reply = value["reply"]
+        if mode != "reply":
+            raise ValueError("只有回复行为可以设置单条提示内容")
+        if not isinstance(reply, str) or not reply.strip() or len(reply) > MAX_REPLY_LENGTH:
+            raise ValueError(f"单条提示内容不能为空且不能超过 {MAX_REPLY_LENGTH} 个字符")
+        normalized["reply"] = reply
     if "mute_duration" in value:
         duration = value["mute_duration"]
         if mode not in {"mute", "recall_mute_kick"}:
@@ -223,6 +236,23 @@ def make_group_session_key(platform_name: str, bot_id: str, group_id: str) -> st
     return json.dumps(
         [platform_name, bot_id, group_id], ensure_ascii=False, separators=(",", ":")
     )
+
+
+def set_rule_behavior(settings: dict, rule_id: str, behavior: dict | None) -> dict:
+    if not isinstance(rule_id, str) or not rule_id:
+        raise ValueError("屏蔽规则 ID 无效")
+    normalized = normalize_settings(settings)
+    for rule in [
+        *normalized["global_rules"],
+        *(rule for rules in normalized["session_rules"].values() for rule in rules),
+    ]:
+        if rule["id"] == rule_id:
+            if behavior is None:
+                rule.pop("behavior", None)
+            else:
+                rule["behavior"] = _normalize_rule_behavior(behavior)
+            return normalize_settings(normalized)
+    raise ValueError("未找到该屏蔽规则，可能已被删除，请刷新页面")
 
 
 def add_global_rule(

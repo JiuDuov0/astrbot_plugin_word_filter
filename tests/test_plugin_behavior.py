@@ -91,7 +91,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 plugin = self.module.WordFilterPlugin(context)
                 self.assertEqual(plugin.settings, self.module.normalize_settings({}))
                 self.assertTrue(plugin.rules_path.is_file())
-                self.assertEqual(context.register_web_api.call_count, 5)
+                self.assertEqual(context.register_web_api.call_count, 7)
                 self.assertFalse(plugin.settings["use_ac_automaton"])
                 self.assertIn(f"/{self.module.PLUGIN_NAME}/rules/add", [call.args[0] for call in context.register_web_api.call_args_list])
                 settings = self.module.add_global_rule(plugin.settings, "word")
@@ -442,6 +442,148 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._write_settings.side_effect = OSError("write failed")
         with self.assertRaises(OSError):
             await self.plugin.add_rule()
+        self.assertIs(self.plugin.settings, before)
+        self.assertIs(self.plugin._get_matcher(self.session), matcher)
+
+    async def test_rule_changes_are_serialized_without_losing_other_updates(self):
+        self.module.json_response = lambda data: data
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"id": "one", "type": "simple", "pattern": "one"}],
+            "session_rules": {self.session: [{"id": "local", "type": "simple", "pattern": "local"}]},
+        })
+        self.module.request.json = AsyncMock(side_effect=[
+            {"id": "one", "type": "simple", "pattern": "updated", "behavior": {"mode": "kick"}},
+            {"id": "local"},
+            {"scope": "global", "type": "simple", "pattern": "added", "behavior": {"mode": "mute", "mute_duration": 60}},
+        ])
+        results = await asyncio.gather(self.plugin.update_rule(), self.plugin.delete_rule(), self.plugin.add_rule())
+        self.assertTrue(all(result["saved"] for result in results))
+        self.assertEqual([rule["pattern"] for rule in self.plugin.settings["global_rules"]], ["updated", "added"])
+        self.assertEqual(self.plugin.settings["global_rules"][0]["behavior"], {"mode": "kick"})
+        self.assertEqual(self.plugin.settings["session_rules"], {})
+
+    async def test_update_at_rule_limit_retains_id_and_match_priority(self):
+        self.module.json_response = lambda data: data
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"id": f"id-{i}", "type": "simple", "pattern": f"word-{i}"} for i in range(500)],
+        })
+        self.module.request.json = AsyncMock(return_value={
+            "id": "id-0", "type": "simple", "pattern": "updated", "behavior": {"mode": "kick"},
+        })
+        result = await self.plugin.update_rule()
+        self.assertTrue(result["saved"])
+        rules = self.plugin.settings["global_rules"]
+        self.assertEqual(len(rules), 500)
+        self.assertEqual((rules[0]["id"], rules[0]["pattern"]), ("id-0", "updated"))
+        match = self.plugin._get_matcher(self.session).find_match("word-1 updated").matched_rule
+        self.assertEqual((match["id"], match["behavior"]["mode"]), ("id-0", "kick"))
+
+    async def test_add_rule_api_saves_behavior_with_rule_in_one_operation(self):
+        self.module.json_response = lambda data: data
+        self.module.error_response = lambda message, status_code: {"error": message, "status": status_code}
+        self.module.request.json = AsyncMock(side_effect=[
+            {"scope": "global", "type": "regex", "pattern": " foo ", "behavior": {"mode": "reply", "reply": "独立提示"}},
+            {"scope": "session", "type": "simple", "pattern": "group", "platform": "aiocqhttp", "bot_id": "bot", "group_id": "group", "behavior": {"mode": "mute", "mute_duration": 60}},
+            {"scope": "global", "type": "simple", "pattern": "inherited", "behavior": None},
+            {"scope": "global", "type": "simple", "pattern": "invalid", "behavior": {"mode": "mute", "mute_duration": 0}},
+        ])
+        first = await self.plugin.add_rule()
+        self.assertEqual(first["rule_id"], self.plugin.settings["global_rules"][0]["id"])
+        self.assertEqual(self.plugin.settings["global_rules"][0]["behavior"], {"mode": "reply", "reply": "独立提示"})
+        second = await self.plugin.add_rule()
+        self.assertEqual(second["rule_id"], self.plugin.settings["session_rules"][self.session][0]["id"])
+        self.assertEqual(self.plugin.settings["session_rules"][self.session][0]["behavior"], {"mode": "mute", "mute_duration": 60})
+        await self.plugin.add_rule()
+        self.assertNotIn("behavior", self.plugin.settings["global_rules"][-1])
+        before = self.plugin.settings
+        self.assertEqual((await self.plugin.add_rule())["status"], 400)
+        self.assertIs(self.plugin.settings, before)
+        self.assertEqual(self.plugin._write_settings.call_count, 3)
+
+    async def test_update_and_delete_rule_api_preserves_order_identity_and_caches(self):
+        self.module.json_response = lambda data: data
+        self.module.error_response = lambda message, status_code: {"error": message, "status": status_code}
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [
+                {"id": "first", "type": "simple", "pattern": "first"},
+                {"id": "second", "type": "simple", "pattern": "second"},
+            ],
+            "session_rules": {
+                self.session: [
+                    {"id": "local", "type": "simple", "pattern": "local"},
+                    {"id": "keep", "type": "simple", "pattern": "keep"},
+                ],
+                "other": [{"id": "merge", "type": "simple", "pattern": "merged"}],
+            },
+        })
+        self.module.request.json = AsyncMock(return_value={
+            "id": "local", "type": "simple", "pattern": "changed", "behavior": {"mode": "mute", "mute_duration": 45},
+        })
+        first_matcher = self.plugin._get_matcher(self.session)
+        other_matcher = self.plugin._get_matcher("other")
+        with tempfile.TemporaryDirectory() as directory:
+            self.plugin.rules_path = Path(directory) / "rules.json"
+            self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
+            result = await self.plugin.update_rule()
+            self.assertTrue(result["saved"])
+            self.assertEqual([rule["id"] for rule in self.plugin.settings["session_rules"][self.session]], ["local", "keep"])
+            self.assertIsNot(self.plugin._get_matcher(self.session), first_matcher)
+            self.assertIs(self.plugin._get_matcher("other"), other_matcher)
+            match = self.plugin._get_matcher(self.session).find_match("changed").matched_rule
+            self.assertEqual(match["behavior"], {"mode": "mute", "mute_duration": 45})
+            self.assertIsNone(self.plugin._get_matcher("other").find_match("changed").matched_rule)
+            self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
+
+            self.module.request.json.return_value = {"id": "first", "type": "regex", "pattern": "merged", "behavior": None}
+            result = await self.plugin.update_rule()
+            self.assertIn("已合并 1 条", result["merge_info"])
+            self.assertNotIn("other", self.plugin.settings["session_rules"])
+            self.assertEqual([rule["id"] for rule in self.plugin.settings["global_rules"]], ["first", "second"])
+            self.assertEqual(self.plugin.settings["global_rules"][0]["type"], "regex")
+            self.assertNotIn("behavior", self.plugin.settings["global_rules"][0])
+            self.assertEqual(len(self.plugin._matcher_cache), 0)
+            self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
+
+            self.module.request.json.return_value = {"id": "local"}
+            other_matcher = self.plugin._get_matcher("other")
+            await self.plugin.delete_rule()
+            self.assertIs(self.plugin._get_matcher("other"), other_matcher)
+            self.assertEqual([rule["id"] for rule in self.plugin.settings["session_rules"][self.session]], ["keep"])
+            self.module.request.json.return_value = {"id": "first"}
+            await self.plugin.delete_rule()
+            self.assertEqual([rule["id"] for rule in self.plugin.settings["global_rules"]], ["second"])
+            self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
+
+    async def test_update_delete_rule_api_rejects_bad_requests_and_failed_writes(self):
+        self.module.error_response = lambda message, status_code: {"error": message, "status": status_code}
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"id": "one", "type": "simple", "pattern": "one"}, {"id": "two", "type": "simple", "pattern": "two"}],
+            "session_rules": {self.session: [{"id": "local", "type": "simple", "pattern": "local"}]},
+        })
+        before = self.plugin.settings
+        for payload in (
+            None, {}, {"id": "one", "type": "simple", "pattern": "new"},
+            {"id": "missing", "type": "simple", "pattern": "new", "behavior": None},
+            {"id": "one", "type": "simple", "pattern": "two", "behavior": None},
+            {"id": "local", "type": "regex", "pattern": "new", "behavior": None},
+            {"id": "local", "type": "simple", "pattern": "two", "behavior": None},
+            {"id": "one", "type": "regex", "pattern": "(", "behavior": None},
+            {"id": "one", "type": "simple", "pattern": "new", "behavior": {"mode": "reply"}},
+        ):
+            with self.subTest(payload=payload):
+                self.module.request.json = AsyncMock(return_value=payload)
+                self.assertEqual((await self.plugin.update_rule())["status"], 400)
+                self.assertIs(self.plugin.settings, before)
+                self.plugin._write_settings.assert_not_called()
+        for payload in (None, {}, {"id": "missing"}):
+            self.module.request.json = AsyncMock(return_value=payload)
+            self.assertEqual((await self.plugin.delete_rule())["status"], 400)
+            self.assertIs(self.plugin.settings, before)
+        self.module.request.json = AsyncMock(return_value={"id": "one"})
+        matcher = self.plugin._get_matcher(self.session)
+        self.plugin._write_settings.side_effect = OSError("write failed")
+        with self.assertRaises(OSError):
+            await self.plugin.delete_rule()
         self.assertIs(self.plugin.settings, before)
         self.assertIs(self.plugin._get_matcher(self.session), matcher)
 

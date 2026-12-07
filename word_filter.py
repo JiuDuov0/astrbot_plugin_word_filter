@@ -72,7 +72,7 @@ def normalize_settings(payload: object) -> dict:
         if key in global_keys:
             raise ValueError(
                 f"全局规则 {rule['pattern']!r} 与其他全局规则重复；"
-                "请先使用群聊命令删除冲突规则后再保存设置"
+                "请先在设置页或群聊删除冲突规则后再保存设置"
             )
         global_keys.add(key)
     global_ids = {rule["id"] for rule in normalized_global}
@@ -94,7 +94,7 @@ def normalize_settings(payload: object) -> dict:
             if key in global_keys or key in session_keys:
                 raise ValueError(
                     f"会话 {session_key} 的屏蔽词 {rule['pattern']!r} 与全局或本会话规则重复；"
-                    "请先在对应群聊删除冲突规则后再保存设置"
+                    "请先在设置页或对应群聊删除冲突规则后再保存设置"
                 )
             session_keys.add(key)
             global_ids.add(rule["id"])
@@ -238,21 +238,28 @@ def make_group_session_key(platform_name: str, bot_id: str, group_id: str) -> st
     )
 
 
-def set_rule_behavior(settings: dict, rule_id: str, behavior: dict | None) -> dict:
+def _find_rule(settings: dict, rule_id: str) -> tuple[str | None, int]:
     if not isinstance(rule_id, str) or not rule_id:
         raise ValueError("屏蔽规则 ID 无效")
-    normalized = normalize_settings(settings)
-    for rule in [
-        *normalized["global_rules"],
-        *(rule for rules in normalized["session_rules"].values() for rule in rules),
-    ]:
+    for index, rule in enumerate(settings["global_rules"]):
         if rule["id"] == rule_id:
-            if behavior is None:
-                rule.pop("behavior", None)
-            else:
-                rule["behavior"] = _normalize_rule_behavior(behavior)
-            return normalize_settings(normalized)
+            return None, index
+    for session_key, rules in settings["session_rules"].items():
+        for index, rule in enumerate(rules):
+            if rule["id"] == rule_id:
+                return session_key, index
     raise ValueError("未找到该屏蔽规则，可能已被删除，请刷新页面")
+
+
+def set_rule_behavior(settings: dict, rule_id: str, behavior: dict | None) -> dict:
+    normalized = normalize_settings(settings)
+    session_key, index = _find_rule(normalized, rule_id)
+    rules = normalized["global_rules"] if session_key is None else normalized["session_rules"][session_key]
+    if behavior is None:
+        rules[index].pop("behavior", None)
+    else:
+        rules[index]["behavior"] = _normalize_rule_behavior(behavior)
+    return normalize_settings(normalized)
 
 
 def add_global_rule(
@@ -366,6 +373,39 @@ def remove_session_word(settings: dict, session_key: str, word: str) -> dict:
         normalized["session_rules"][session_key] = remaining
     else:
         normalized["session_rules"].pop(session_key, None)
+    return normalized
+
+
+def update_rule(
+    settings: dict, rule_id: str, pattern: str, rule_type: str, behavior: dict | None
+) -> dict:
+    normalized = normalize_settings(settings)
+    session_key, index = _find_rule(normalized, rule_id)
+    rules = normalized["global_rules"] if session_key is None else normalized["session_rules"][session_key]
+    rules.pop(index)
+    if session_key is None:
+        updated = add_global_rule(normalized, pattern, rule_type, behavior)
+        rules = updated["global_rules"]
+    else:
+        if rule_type != "simple":
+            raise ValueError("群会话规则只支持简单屏蔽词")
+        updated = add_session_word(normalized, session_key, pattern, behavior)
+        rules = updated["session_rules"][session_key]
+    rule = rules.pop()
+    rule["id"] = rule_id
+    if behavior is None:
+        rule.pop("behavior")
+    rules.insert(index, rule)
+    return normalize_settings(updated)
+
+
+def remove_rule_by_id(settings: dict, rule_id: str) -> dict:
+    normalized = normalize_settings(settings)
+    session_key, index = _find_rule(normalized, rule_id)
+    rules = normalized["global_rules"] if session_key is None else normalized["session_rules"][session_key]
+    rules.pop(index)
+    if session_key is not None and not rules:
+        del normalized["session_rules"][session_key]
     return normalized
 
 

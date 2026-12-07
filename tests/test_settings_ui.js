@@ -15,151 +15,238 @@ class Element {
   }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; this.textContent = ""; }
-  get childElementCount() { return this.children.filter((item) => item instanceof Element).length; }
   setAttribute(name, value) { this[name] = value; }
   addEventListener(name, handler) { this.listeners[name] = handler; }
-  async dispatch(name) { await this.listeners[name]({ preventDefault() {} }); }
+  async dispatch(name) {
+    if (name === "click" && this.disabled) return;
+    await this.listeners[name]({ preventDefault() {} });
+  }
 }
 
-test("each rule has independent editable behavior without losing other drafts", async () => {
-  const ids = ["global-rules", "session-rules", "status", "behavior", "mute-duration-field",
-    "use-ac", "case-sensitive", "regex-timeout", "reply", "mute-duration", "save", "get-source",
-    "global-add-form", "global-add", "global-add-type", "global-add-pattern", "global-add-status",
-    "session-add-form", "session-add", "session-select", "session-platform", "session-bot",
-    "session-group", "session-add-pattern", "session-add-status"];
+const clone = (value) => JSON.parse(JSON.stringify(value));
+const info = (row) => row.children[0].children[0];
+const actions = (row) => row.children[0].children[1].children;
+const editor = (row) => row.children[1];
+const control = (label) => label.children[1];
+const behaviorControl = (behavior, index) => control(behavior.children[index]);
+
+async function setup(count = 11) {
+  const ids = ["status", "behavior", "mute-duration-field", "use-ac", "case-sensitive", "regex-timeout", "reply", "mute-duration", "save", "get-source", "session-select", "session-platform", "session-bot", "session-group", "global-add-type"];
+  for (const scope of ["global", "session"]) {
+    for (const suffix of ["rules", "add-form", "add", "add-pattern", "add-status", "add-behavior", "prev", "next", "page", "list-status"]) ids.push(`${scope}-${suffix}`);
+  }
   const elements = Object.fromEntries(ids.map((id) => [id, new Element("div")]));
+  elements["global-add-type"].value = "simple";
   global.document = {
-    getElementById: (id) => elements[id],
+    getElementById: (id) => {
+      assert.ok(elements[id], `missing fake element ${id}`);
+      return elements[id];
+    },
     createElement: (tag) => new Element(tag),
   };
   const sessionKey = JSON.stringify(["aiocqhttp", "bot", "group"]);
   const settings = {
-    global_rules: [
-      { id: "simple", type: "simple", pattern: "简单", behavior: { mode: "silent" } },
-      { id: "regex", type: "regex", pattern: "r.*", behavior: { mode: "reply", reply: "独立提示" } },
-    ],
-    session_rules: { [sessionKey]: [{ id: "session", type: "simple", pattern: "群词" }] },
-    use_ac_automaton: true,
+    global_rules: Array.from({ length: count }, (_, i) => ({ id: `g${i}`, type: "simple", pattern: `global-${i}`, behavior: { mode: "silent" } })),
+    session_rules: count ? { [sessionKey]: Array.from({ length: count }, (_, i) => ({ id: `s${i}`, type: "simple", pattern: `session-${i}`, behavior: { mode: "silent" } })) } : {},
+    use_ac_automaton: false,
     case_sensitive: false,
     regex_timeout_ms: 50,
     behavior: { mode: "silent", reply: "全局提示", mute_duration: 600 },
   };
   const calls = [];
   let rejectNext = false;
-  global.window = { AstrBotPluginView: {
-    ready: async () => {},
-    apiGet: async () => settings,
-    apiPost: async (route, payload) => {
-      calls.push({ route, payload });
-      if (rejectNext) { rejectNext = false; throw new Error("规则已删除"); }
-      if (route === "rules/add") {
-        const rule = { id: `new-${calls.length}`, type: payload.type, pattern: payload.pattern, behavior: { mode: "silent" } };
-        let merge_info = "";
-        if (payload.scope === "global") {
-          settings.global_rules.push(rule);
-          if (payload.pattern === "群词") {
-            settings.session_rules[sessionKey] = settings.session_rules[sessionKey].filter((item) => item.pattern !== "群词");
-            merge_info = "已合并 1 条重复的群会话规则，以全局规则行为为准。";
+  let nextId = 0;
+  const findRule = (id) => {
+    const lists = [settings.global_rules, ...Object.values(settings.session_rules)];
+    for (const list of lists) {
+      const index = list.findIndex((rule) => rule.id === id);
+      if (index >= 0) return [list, index];
+    }
+    throw new Error("规则已删除");
+  };
+  global.window = {
+    AstrBotPluginView: {
+      ready: async () => {},
+      apiGet: async () => clone(settings),
+      apiPost: async (route, payload) => {
+        calls.push({ route, payload: clone(payload) });
+        if (rejectNext) { rejectNext = false; throw new Error("规则操作失败"); }
+        if (route === "rules/add") {
+          const rule = { id: `new${nextId++}`, type: payload.type, pattern: payload.pattern };
+          if (payload.behavior !== null) rule.behavior = clone(payload.behavior);
+          if (payload.scope === "global") settings.global_rules.push(rule);
+          else {
+            const key = JSON.stringify([payload.platform, payload.bot_id, payload.group_id]);
+            (settings.session_rules[key] ??= []).push(rule);
           }
-        } else {
-          const key = JSON.stringify([payload.platform, payload.bot_id, payload.group_id]);
-          (settings.session_rules[key] ??= []).push(rule);
+          return { saved: true, settings: clone(settings), rule_id: rule.id, merge_info: "" };
         }
-        return { saved: true, settings, merge_info };
-      }
-      return route === "rules/save" ? { settings } : { saved: true };
+        if (route === "rules/update") {
+          const [list, index] = findRule(payload.id);
+          const rule = { id: payload.id, type: payload.type, pattern: payload.pattern };
+          if (payload.behavior !== null) rule.behavior = clone(payload.behavior);
+          list[index] = rule;
+          return { saved: true, settings: clone(settings), merge_info: "" };
+        }
+        if (route === "rules/delete") {
+          const [list, index] = findRule(payload.id);
+          list.splice(index, 1);
+          for (const [key, rules] of Object.entries(settings.session_rules)) if (!rules.length) delete settings.session_rules[key];
+          return { saved: true, settings: clone(settings) };
+        }
+        if (route === "rules/save") return { saved: true, settings: clone(settings) };
+        throw new Error(`unexpected route ${route}`);
+      },
     },
-  } };
+  };
   const source = await fs.readFile(path.join(__dirname, "..", "views", "settings", "app.js"), "utf8");
-  await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+  await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}#${count}`);
+  return { elements, settings, sessionKey, calls, failNext: () => { rejectNext = true; } };
+}
 
-  const simple = elements["global-rules"].children[0];
-  const regex = elements["global-rules"].children[1];
-  const session = elements["session-rules"].children[1];
-  const mode = (row) => row.children[2].children[1];
-  const reply = (row) => row.children[3].children[1];
-  const duration = (row) => row.children[4].children[1];
-  const save = (row) => row.children[5];
+test("create, paginate, edit and delete rules without losing unrelated drafts", async () => {
+  const { elements: e, settings, sessionKey, calls, failNext } = await setup();
+  assert.equal(e["global-rules"].children.length, 10);
+  assert.equal(e["session-rules"].children.length, 10);
+  assert.match(e["global-page"].textContent, /第 1 \/ 2 页 · 共 11 条/);
+  assert.equal(e["global-prev"].disabled, true);
+  assert.equal(e["global-next"].disabled, false);
 
-  assert.equal(mode(regex).value, "reply");
-  assert.equal(reply(regex).value, "独立提示");
-  assert.equal(regex.children[3].hidden, false);
-  assert.equal(regex.children[4].hidden, true);
-  mode(simple).value = "mute";
-  await mode(simple).dispatch("change");
-  assert.equal(simple.children[4].hidden, false);
-  duration(simple).value = "0";
-  await save(simple).dispatch("click");
-  assert.match(simple.children[6].textContent, /禁言时长/);
-  assert.equal(calls.length, 0);
-  duration(simple).value = "120";
-  reply(regex).value = "未保存的提示";
-  await save(simple).dispatch("click");
-  assert.deepEqual(calls[0], { route: "rules/behavior", payload: { id: "simple", behavior: { mode: "mute", mute_duration: 120 } } });
-  assert.equal(reply(regex).value, "未保存的提示");
+  const firstGlobal = e["global-rules"].children[0];
+  await actions(firstGlobal)[0].dispatch("click");
+  const globalEditor = editor(firstGlobal);
+  assert.equal(globalEditor.hidden, false);
+  control(globalEditor.children[1]).value = "修改草稿";
+  e.reply.value = "未保存的全局设置";
+  await e["global-next"].dispatch("click");
+  assert.equal(e["global-rules"].children.length, 1);
+  assert.match(e["session-page"].textContent, /第 1 \/ 2/);
+  await e["global-prev"].dispatch("click");
+  assert.equal(editor(e["global-rules"].children[0]), globalEditor);
+  assert.equal(control(globalEditor.children[1]).value, "修改草稿");
 
-  await elements.save.dispatch("click");
-  assert.equal(reply(regex).value, "未保存的提示");
-  await save(regex).dispatch("click");
-  assert.deepEqual(calls[2], { route: "rules/behavior", payload: { id: "regex", behavior: { mode: "reply", reply: "未保存的提示" } } });
-  mode(session).value = "inherit";
-  await save(session).dispatch("click");
-  assert.deepEqual(calls[3], { route: "rules/behavior", payload: { id: "session", behavior: null } });
+  const globalBehavior = e["global-add-behavior"].children[0];
+  behaviorControl(globalBehavior, 0).value = "reply";
+  await behaviorControl(globalBehavior, 0).dispatch("change");
+  assert.equal(globalBehavior.children[1].hidden, false);
+  behaviorControl(globalBehavior, 1).value = "独立提示";
+  e["global-add-type"].value = "regex";
+  e["global-add-pattern"].value = " foo ";
+  await e["global-add-form"].dispatch("submit");
+  assert.deepEqual(calls.at(-1), { route: "rules/add", payload: { scope: "global", type: "regex", pattern: " foo ", behavior: { mode: "reply", reply: "独立提示" } } });
+  assert.equal(e["global-add-pattern"].value, "");
+  assert.match(e["global-page"].textContent, /第 2 \/ 2 页 · 共 12 条/);
+  assert.equal(info(e["global-rules"].children[1]).children[1].textContent, " foo ");
+  assert.equal(e.reply.value, "未保存的全局设置");
+  await e["global-prev"].dispatch("click");
+  assert.equal(editor(e["global-rules"].children[0]), globalEditor);
 
-  rejectNext = true;
-  await save(regex).dispatch("click");
-  assert.equal(regex.children[6].textContent, "规则已删除");
-  assert.equal(reply(regex).value, "未保存的提示");
-  assert.equal(save(regex).disabled, false);
+  control(globalEditor.children[0]).value = "regex";
+  const editBehavior = globalEditor.children[2];
+  behaviorControl(editBehavior, 0).value = "mute";
+  await behaviorControl(editBehavior, 0).dispatch("change");
+  behaviorControl(editBehavior, 2).value = "0";
+  await globalEditor.children[3].children[0].dispatch("click");
+  assert.match(e["global-list-status"].textContent, /禁言时长/);
+  behaviorControl(editBehavior, 2).value = "90";
+  await globalEditor.children[3].children[0].dispatch("click");
+  assert.deepEqual(calls.at(-1), { route: "rules/update", payload: { id: "g0", type: "regex", pattern: "修改草稿", behavior: { mode: "mute", mute_duration: 90 } } });
+  assert.equal(info(e["global-rules"].children[0]).children[1].textContent, "修改草稿");
+  assert.match(info(e["global-rules"].children[0]).children[2].textContent, /禁言/);
 
-  elements["session-select"].value = sessionKey;
-  await elements["session-select"].dispatch("change");
-  assert.equal(elements["session-platform"].value, "aiocqhttp");
-  assert.equal(elements["session-bot"].value, "bot");
-  assert.equal(elements["session-group"].value, "group");
-  elements["session-add-pattern"].value = "新群词";
-  elements["reply"].value = "未保存的全局提示";
-  mode(session).value = "mute";
-  duration(session).value = "90";
-  await elements["session-add-form"].dispatch("submit");
-  assert.deepEqual(calls.at(-1), { route: "rules/add", payload: { scope: "session", type: "simple", pattern: "新群词", platform: "aiocqhttp", bot_id: "bot", group_id: "group" } });
-  assert.equal(elements["session-add-pattern"].value, "");
-  assert.equal(elements["session-rules"].children[2].children[1].textContent, "新群词");
-  assert.equal(reply(regex).value, "未保存的提示");
-  assert.equal(mode(elements["session-rules"].children[1]).value, "mute");
-  assert.equal(duration(elements["session-rules"].children[1]).value, "90");
-  assert.equal(elements.reply.value, "未保存的全局提示");
+  e["session-select"].value = sessionKey;
+  await e["session-select"].dispatch("change");
+  assert.equal(e["session-platform"].value, "aiocqhttp");
+  assert.equal(e["session-bot"].value, "bot");
+  assert.equal(e["session-group"].value, "group");
+  const sessionBehavior = e["session-add-behavior"].children[0];
+  behaviorControl(sessionBehavior, 0).value = "mute";
+  behaviorControl(sessionBehavior, 2).value = "60";
+  e["session-add-pattern"].value = "新群词";
+  await e["session-add-form"].dispatch("submit");
+  assert.deepEqual(calls.at(-1), { route: "rules/add", payload: { scope: "session", type: "simple", pattern: "新群词", platform: "aiocqhttp", bot_id: "bot", group_id: "group", behavior: { mode: "mute", mute_duration: 60 } } });
+  assert.match(e["session-page"].textContent, /第 2 \/ 2 页 · 共 12 条/);
+  assert.match(info(e["session-rules"].children[1]).children[0].textContent, /群 group/);
+  await e["session-prev"].dispatch("click");
+  const sessionRow = e["session-rules"].children[0];
+  await actions(sessionRow)[0].dispatch("click");
+  const sessionEditor = editor(sessionRow);
+  control(sessionEditor.children[0]).value = "群词修改";
+  behaviorControl(sessionEditor.children[1], 0).value = "inherit";
+  failNext();
+  await sessionEditor.children[2].children[0].dispatch("click");
+  assert.equal(e["session-list-status"].textContent, "规则操作失败");
+  assert.equal(control(sessionEditor.children[0]).value, "群词修改");
+  await sessionEditor.children[2].children[0].dispatch("click");
+  assert.deepEqual(calls.at(-1), { route: "rules/update", payload: { id: "s0", type: "simple", pattern: "群词修改", behavior: null } });
+  assert.equal(settings.session_rules[sessionKey][0].pattern, "群词修改");
+  assert.equal("behavior" in settings.session_rules[sessionKey][0], false);
 
-  elements["session-bot"].value = "other-bot";
-  elements["session-group"].value = "other-group";
-  elements["session-add-pattern"].value = "新群";
-  await elements["session-add-form"].dispatch("submit");
-  assert.equal(calls.at(-1).payload.bot_id, "other-bot");
-  assert.equal(calls.at(-1).payload.group_id, "other-group");
-  assert.equal(elements["session-select"].children.length, 3);
+  await e["session-next"].dispatch("click");
+  const before = calls.length;
+  const toCancel = e["session-rules"].children[0];
+  await actions(toCancel)[1].dispatch("click");
+  assert.equal(toCancel.children[2].hidden, false);
+  await toCancel.children[2].children[2].dispatch("click");
+  assert.equal(toCancel.children[2].hidden, true);
+  assert.equal(calls.length, before);
+  for (const index of [1, 0]) {
+    const row = e["session-rules"].children[index];
+    await actions(row)[1].dispatch("click");
+    await row.children[2].children[1].dispatch("click");
+  }
+  assert.match(e["session-page"].textContent, /第 1 \/ 1 页 · 共 10 条/);
+  assert.equal(e["session-rules"].children.length, 10);
+  assert.equal(e.reply.value, "未保存的全局设置");
 
-  elements["global-add-type"].value = "regex";
-  elements["global-add-pattern"].value = " foo ";
-  await elements["global-add-form"].dispatch("submit");
-  assert.deepEqual(calls.at(-1), { route: "rules/add", payload: { scope: "global", type: "regex", pattern: " foo " } });
-  assert.equal(elements["global-rules"].children[2].children[1].textContent, " foo ");
-  assert.equal(reply(regex).value, "未保存的提示");
+  await e["global-next"].dispatch("click");
+  for (const index of [1, 0]) {
+    const row = e["global-rules"].children[index];
+    await actions(row)[1].dispatch("click");
+    await row.children[2].children[1].dispatch("click");
+  }
+  assert.match(e["global-page"].textContent, /第 1 \/ 1 页 · 共 10 条/);
+  assert.equal(e["global-rules"].children.length, 10);
 
-  rejectNext = true;
-  elements["global-add-pattern"].value = "错误";
-  await elements["global-add-form"].dispatch("submit");
-  assert.equal(elements["global-add-status"].textContent, "规则已删除");
-  assert.equal(elements["global-add-pattern"].value, "错误");
-  assert.equal(elements["global-add"].disabled, false);
-  assert.equal(reply(regex).value, "未保存的提示");
+  behaviorControl(globalBehavior, 0).value = "mute";
+  behaviorControl(globalBehavior, 2).value = "0";
+  e["global-add-pattern"].value = "保留输入";
+  const beforeInvalid = calls.length;
+  await e["global-add-form"].dispatch("submit");
+  assert.equal(calls.length, beforeInvalid);
+  assert.match(e["global-add-status"].textContent, /禁言时长/);
+  behaviorControl(globalBehavior, 2).value = "30";
+  failNext();
+  await e["global-add-form"].dispatch("submit");
+  assert.equal(e["global-add-status"].textContent, "规则操作失败");
+  assert.equal(e["global-add-pattern"].value, "保留输入");
+  behaviorControl(globalBehavior, 0).value = "inherit";
+  await e["global-add-form"].dispatch("submit");
+  assert.equal(calls.at(-1).payload.behavior, null);
+  assert.equal(e["global-add-pattern"].value, "");
+  assert.match(e["global-page"].textContent, /第 2 \/ 2 页 · 共 11 条/);
+});
 
-  elements["global-add-type"].value = "simple";
-  elements["global-add-pattern"].value = "群词";
-  await elements["global-add-form"].dispatch("submit");
-  assert.match(elements["global-add-status"].textContent, /已合并 1 条/);
-  assert.equal(elements["session-rules"].children.length, 4);
-  assert.equal(elements["session-rules"].children[1].children[1].textContent, "新群词");
-  assert.equal(reply(regex).value, "未保存的提示");
+test("empty lists and first additions use silent behavior and valid pagination", async () => {
+  const { elements: e, calls } = await setup(0);
+  assert.equal(e["global-rules"].children[0].textContent, "暂无全局规则");
+  assert.equal(e["session-rules"].children[0].textContent, "暂无群会话屏蔽词");
+  assert.match(e["global-page"].textContent, /第 1 \/ 1 页 · 共 0 条/);
+  assert.equal(e["global-prev"].disabled, true);
+  assert.equal(e["global-next"].disabled, true);
+  e["global-add-pattern"].value = "新词";
+  await e["global-add-form"].dispatch("submit");
+  assert.deepEqual(calls.at(-1).payload.behavior, { mode: "silent" });
+  assert.equal(info(e["global-rules"].children[0]).children[1].textContent, "新词");
+  assert.match(e["global-page"].textContent, /共 1 条/);
+  e["session-platform"].value = "aiocqhttp";
+  e["session-bot"].value = "bot";
+  e["session-group"].value = "group";
+  e["session-add-pattern"].value = "群词";
+  await e["session-add-form"].dispatch("submit");
+  assert.deepEqual(calls.at(-1).payload.behavior, { mode: "silent" });
+  assert.equal(info(e["session-rules"].children[0]).children[1].textContent, "群词");
+  assert.match(e["session-page"].textContent, /共 1 条/);
 });
 
 test("settings page contains the controls referenced by the script", async () => {
@@ -168,11 +255,10 @@ test("settings page contains the controls referenced by the script", async () =>
   const source = await fs.readFile(path.join(root, "app.js"), "utf8");
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]);
   assert.equal(new Set(ids).size, ids.length);
-  for (const match of source.matchAll(/document\.getElementById\("([^"]+)"\)/g)) {
-    assert.ok(ids.includes(match[1]), `missing #${match[1]}`);
+  for (const match of source.matchAll(/document\.getElementById\("([^"]+)"\)/g)) assert.ok(ids.includes(match[1]), `missing #${match[1]}`);
+  for (const scope of ["global", "session"]) {
+    for (const suffix of ["rules", "add-form", "add", "add-pattern", "add-status", "add-behavior", "prev", "next", "page", "list-status"]) assert.ok(ids.includes(`${scope}-${suffix}`));
+    assert.match(html, new RegExp(`<ul id="${scope}-rules"`));
+    assert.match(html, new RegExp(`id="${scope}-add" type="submit" disabled`));
   }
-  assert.match(html, /<form id="global-add-form">/);
-  assert.match(html, /<form id="session-add-form">/);
-  assert.match(html, /id="global-add" type="submit" disabled/);
-  assert.match(html, /id="session-add" type="submit" disabled/);
 });

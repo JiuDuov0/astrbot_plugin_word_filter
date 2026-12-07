@@ -66,6 +66,30 @@ def _format_merged_session_rules(previous: dict, updated: dict) -> str:
     return f"已合并 {removed} 条重复的群会话规则，以全局规则行为为准。" if removed else ""
 
 
+def _llm_rule_behavior(mode: str, mute_duration: int | None, reply: str | None) -> dict:
+    if not isinstance(mode, str):
+        raise ValueError("命中行为必须是字符串")
+    mode = mode.strip()
+    mode = COMMAND_BEHAVIOR_MODES.get(mode, mode.lower())
+    if mode not in COMMAND_BEHAVIOR_LABELS:
+        raise ValueError(f"不支持的行为，请选择：{'、'.join(COMMAND_BEHAVIOR_MODES)}")
+    behavior: dict[str, str | int] = {"mode": mode}
+    if mute_duration is not None:
+        behavior["mute_duration"] = mute_duration
+    if reply is not None:
+        behavior["reply"] = reply
+    return behavior
+
+
+def _format_llm_rule_behavior(behavior: dict, settings: dict) -> str:
+    text = _format_rule_behavior({"behavior": behavior})
+    if behavior["mode"] in {"mute", "recall_mute_kick"} and "mute_duration" not in behavior:
+        text += f"禁言时长沿用全局设置，当前为 {settings['behavior']['mute_duration']} 秒。"
+    if behavior["mode"] == "reply" and "reply" not in behavior:
+        text += "提示内容沿用全局设置。"
+    return text
+
+
 def _parse_rule_command_options(value: str) -> tuple[str, dict | None]:
     marker = re.search(r"\s+--行为\s+", value)
     if marker is None:
@@ -233,11 +257,17 @@ class WordFilterPlugin(Star):
         return matcher
 
     @filter.llm_tool(name="add_session_blocked_word")
-    async def llm_add_session_word(self, event: AstrMessageEvent, word: str) -> str:
+    async def llm_add_session_word(
+        self, event: AstrMessageEvent, word: str, behavior: str = "silent",
+        mute_duration: int | None = None, reply: str | None = None,
+    ) -> str:
         """Add a simple blocked word to the current group as a group or AstrBot administrator.
 
         Args:
             word(string): The exact word or phrase to block in the current group.
+            behavior(string): Optional action: silent (default), reply, recall, mute, kick, or recall_mute_kick (recall, mute and kick). Omit when no action was requested.
+            mute_duration(number): Optional whole number of seconds from 1 to 2592000, only for mute or recall_mute_kick. Convert minutes or hours to seconds. Omit to use the global mute duration.
+            reply(string): Optional rule-specific reply text, only for reply. Omit to use the configured global reply, which must not be empty.
         """
         group_id = event.get_group_id()
         if not group_id:
@@ -251,31 +281,41 @@ class WordFilterPlugin(Star):
             str(group_id),
         )
         try:
+            rule_behavior = _llm_rule_behavior(behavior, mute_duration, reply)
             async with self._settings_lock:
-                settings = add_session_word(self.settings, session_key, word)
+                settings = add_session_word(self.settings, session_key, word, rule_behavior)
                 self._save_settings(settings)
+                behavior_info = _format_llm_rule_behavior(rule_behavior, settings)
         except ValueError as error:
             return str(error)
-        return "已添加本群会话屏蔽词。"
+        return f"已添加本群会话屏蔽词。{behavior_info}"
 
     @filter.llm_tool(name="add_global_blocked_word")
-    async def llm_add_global_word(self, event: AstrMessageEvent, word: str) -> str:
+    async def llm_add_global_word(
+        self, event: AstrMessageEvent, word: str, behavior: str = "silent",
+        mute_duration: int | None = None, reply: str | None = None,
+    ) -> str:
         """Add a simple blocked word globally; only AstrBot administrators may use it.
 
         Args:
             word(string): The exact word or phrase to block in every group.
+            behavior(string): Optional action: silent (default), reply, recall, mute, kick, or recall_mute_kick (recall, mute and kick). Omit when no action was requested.
+            mute_duration(number): Optional whole number of seconds from 1 to 2592000, only for mute or recall_mute_kick. Convert minutes or hours to seconds. Omit to use the global mute duration.
+            reply(string): Optional rule-specific reply text, only for reply. Omit to use the configured global reply, which must not be empty.
         """
         if not event.is_admin():
             return "权限不足：只有 AstrBot 管理员可以添加全局屏蔽词。"
 
         try:
+            rule_behavior = _llm_rule_behavior(behavior, mute_duration, reply)
             async with self._settings_lock:
-                settings = add_global_rule(self.settings, word, "simple")
+                settings = add_global_rule(self.settings, word, "simple", rule_behavior)
                 merge_info = _format_merged_session_rules(self.settings, settings)
                 self._save_settings(settings)
+                behavior_info = _format_llm_rule_behavior(rule_behavior, settings)
         except ValueError as error:
             return str(error)
-        return f"已添加全局屏蔽词。{merge_info}"
+        return f"已添加全局屏蔽词。{behavior_info}{merge_info}"
 
     async def _call_group_action(self, event, action: str, **params) -> None:
         bot = getattr(event, "bot", None)

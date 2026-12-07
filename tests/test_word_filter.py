@@ -1,5 +1,6 @@
 import itertools
 import unittest
+from unittest.mock import Mock, patch
 
 from word_filter import (
     RuleMatcher,
@@ -82,6 +83,41 @@ class RuleMatcherTests(unittest.TestCase):
         result = matcher.find_match("a" * 5000 + "!")
         self.assertIsNone(result.matched_rule)
         self.assertIn("(a+)+$", result.timed_out_patterns)
+
+    def test_budget_exhaustion_does_not_report_completed_regexes(self):
+        matcher = self.make_matcher([
+            {"type": "regex", "pattern": "first"},
+            {"type": "regex", "pattern": "second"},
+            {"type": "regex", "pattern": "third"},
+        ])
+        first = Mock()
+        first.search.return_value = None
+        matcher._regex_rules[0] = (matcher._regex_rules[0][0], first)
+        with patch("word_filter.monotonic", side_effect=[0, 0.001, 0.1]):
+            result = matcher.find_match("message")
+        first.search.assert_called_once()
+        self.assertEqual(result.timed_out_patterns, ("second", "third"))
+
+    def test_global_duplicates_validation_allows_legacy_load_and_cleanup(self):
+        settings = normalize_settings({"case_sensitive": True, "global_rules": [
+            {"type": "simple", "pattern": "abc"},
+            {"type": "simple", "pattern": "ABC"},
+        ]})
+        with self.assertRaisesRegex(ValueError, "全局规则.*重复"):
+            normalize_settings({**settings, "case_sensitive": False}, check_global_duplicates=True)
+        legacy = normalize_settings({**settings, "case_sensitive": False})
+        self.assertEqual(len(legacy["global_rules"]), 2)
+        repaired = remove_global_word(legacy, "abc")
+        self.assertEqual(normalize_settings(repaired, check_global_duplicates=True)["global_rules"], [])
+
+    def test_case_change_reports_conflicting_session(self):
+        settings = normalize_settings({
+            "case_sensitive": True,
+            "global_rules": [{"type": "simple", "pattern": "abc"}],
+            "session_rules": {"group": [{"type": "simple", "pattern": "ABC"}]},
+        })
+        with self.assertRaisesRegex(ValueError, "group.*ABC.*删除"):
+            normalize_settings({**settings, "case_sensitive": False})
 
     def test_regex_timeout_budget_is_configurable_and_bounded(self):
         settings = normalize_settings({"regex_timeout_ms": 125})

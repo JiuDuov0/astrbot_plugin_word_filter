@@ -61,6 +61,7 @@
         <h2>群聊管理指令</h2>
         <p><code>/屏蔽词 添加 &lt;词语&gt;</code>、<code>/屏蔽词 删除 &lt;词语&gt;</code>、<code>/屏蔽词 列表</code></p>
         <p><code>/全局屏蔽词 添加|删除 &lt;词语&gt;</code>、<code>/全局正则 添加|删除 &lt;表达式&gt;</code>、<code>/全局屏蔽词 列表</code>（仅 AstrBot 管理员）</p>
+        <p class="hint">支持 AstrBot 唤醒前缀。正则首尾包含空白时，使用 JSON 字符串，例如 <code>/全局正则 添加 --json " foo "</code> 或 <code>/全局正则 删除 --json " foo "</code>；JSON 中的反斜杠需写成 <code>\\</code>。</p>
         <p>添加时可为单条规则指定行为：在规则内容末尾添加 <code>--行为 禁言 --秒 60</code>。行为可选静默、回复、撤回、禁言、踢出或撤回禁言踢出；回复使用下方设置的提示内容，秒数只用于禁言行为。新规则未指定行为时默认为静默；禁言未指定秒数时使用全局禁言时长。已有的无独立行为规则仍使用全局命中行为。</p>
         <p class="hint">支持 LLM 工具调用：群主、群管理员或 AstrBot 管理员可通过 <code>add_session_blocked_word</code> 添加当前群屏蔽词；仅 AstrBot 管理员可通过 <code>add_global_blocked_word</code> 添加全局屏蔽词。私聊中不能添加群会话词。</p>
       </section>

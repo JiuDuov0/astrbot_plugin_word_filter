@@ -31,6 +31,7 @@ class PluginImportTests(unittest.TestCase):
         util.get_astrbot_plugin_data_path = lambda: None
         web = types.ModuleType("astrbot.api.web")
         web.error_response = web.file_response = web.json_response = lambda *a, **k: None
+        web.stream_response = lambda *a, **k: None
         web.request = object()
         modules = {
             package_name: package,

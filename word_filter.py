@@ -36,7 +36,7 @@ def _rule_key(rule: dict, case_sensitive: bool) -> str:
     return pattern.casefold()
 
 
-def normalize_settings(payload: object) -> dict:
+def normalize_settings(payload: object, *, check_global_duplicates: bool = False) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("设置内容必须是 JSON 对象")
 
@@ -61,7 +61,15 @@ def normalize_settings(payload: object) -> dict:
     normalized_global = _normalize_rule_list(
         global_rules, case_sensitive, allow_regex=True
     )
-    global_keys = {_rule_key(rule, case_sensitive) for rule in normalized_global}
+    global_keys = set()
+    for rule in normalized_global:
+        key = _rule_key(rule, case_sensitive)
+        if check_global_duplicates and key in global_keys:
+            raise ValueError(
+                f"全局规则 {rule['pattern']!r} 与其他全局规则重复；"
+                "请先使用群聊命令删除冲突规则后再保存设置"
+            )
+        global_keys.add(key)
     global_ids = {rule["id"] for rule in normalized_global}
 
     session_rules = payload.get("session_rules", {})
@@ -79,7 +87,10 @@ def normalize_settings(payload: object) -> dict:
         for rule in normalized_rules:
             key = _rule_key(rule, case_sensitive)
             if key in global_keys or key in session_keys:
-                raise ValueError("会话屏蔽词与全局屏蔽词或本会话屏蔽词重复")
+                raise ValueError(
+                    f"会话 {session_key} 的屏蔽词 {rule['pattern']!r} 与全局或本会话规则重复；"
+                    "请先在对应群聊删除冲突规则后再保存设置"
+                )
             session_keys.add(key)
             global_ids.add(rule["id"])
         if normalized_rules:
@@ -365,12 +376,12 @@ class RuleMatcher:
 
         deadline = monotonic() + self.regex_timeout_seconds
         timed_out_patterns = []
-        for rule, compiled in self._regex_rules:
+        for index, (rule, compiled) in enumerate(self._regex_rules):
             remaining = deadline - monotonic()
             if remaining <= 0:
                 timed_out_patterns.extend(
                     candidate["pattern"]
-                    for candidate, _ in self._regex_rules
+                    for candidate, _ in self._regex_rules[index:]
                     if candidate["pattern"] not in timed_out_patterns
                 )
                 break

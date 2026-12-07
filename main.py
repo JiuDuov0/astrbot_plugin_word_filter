@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import re
@@ -12,7 +13,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 from astrbot.api.util import get_astrbot_plugin_data_path
-from astrbot.api.web import error_response, file_response, json_response, request
+from astrbot.api.web import error_response, json_response, request, stream_response
 
 from .word_filter import (
     RuleMatcher,
@@ -72,6 +73,22 @@ def _parse_rule_command_options(value: str) -> tuple[str, dict | None]:
             behavior["mute_duration"] = int(duration_text)
         except ValueError as error:
             raise ValueError("禁言秒数必须是整数") from error
+    return pattern, behavior
+
+
+def _parse_regex_json(value: str, action: str) -> tuple[str, dict | None]:
+    try:
+        pattern, end = json.JSONDecoder().raw_decode(value[len("--json "):].lstrip())
+    except json.JSONDecodeError as error:
+        raise ValueError("--json 后必须是有效的 JSON 字符串") from error
+    if not isinstance(pattern, str):
+        raise ValueError("--json 后必须是有效的 JSON 字符串")
+    remainder = value[len("--json "):].lstrip()[end:].strip()
+    if not remainder:
+        return pattern, None
+    if action != "添加" or not remainder.startswith("--行为 "):
+        raise ValueError(f"命令参数格式错误。{COMMAND_USAGE}")
+    _, behavior = _parse_rule_command_options(f"pattern {remainder}")
     return pattern, behavior
 
 
@@ -333,6 +350,8 @@ class WordFilterPlugin(Star):
             return None
 
         command = parts[0]
+        if not command.startswith("/") and getattr(event, "is_at_or_wake_command", False):
+            command = "/" + command
         if command == "/屏蔽词":
             if len(parts) < 2:
                 return f"用法：/屏蔽词 添加 <词语>、/屏蔽词 删除 <词语>、/屏蔽词 列表；添加可带 {COMMAND_USAGE}"
@@ -394,11 +413,14 @@ class WordFilterPlugin(Star):
         if len(parts) < 3 or not parts[2].strip():
             return f"请提供要{action}的规则内容。"
         try:
-            pattern, rule_behavior = (
-                _parse_rule_command_options(parts[2])
-                if action == "添加"
-                else (parts[2].strip(), None)
-            )
+            if rule_type == "regex" and parts[2].startswith("--json "):
+                pattern, rule_behavior = _parse_regex_json(parts[2], action)
+            else:
+                pattern, rule_behavior = (
+                    _parse_rule_command_options(parts[2])
+                    if action == "添加"
+                    else (parts[2].strip(), None)
+                )
             async with self._settings_lock:
                 settings = (
                     add_global_rule(self.settings, pattern, rule_type, rule_behavior)
@@ -415,38 +437,28 @@ class WordFilterPlugin(Star):
         )
         return f"已{action}全局屏蔽规则。{behavior_info}"
 
+    @staticmethod
+    def _build_source_archive(plugin_root: Path) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for path in plugin_root.rglob("*"):
+                relative_path = path.relative_to(plugin_root)
+                if not path.is_file() or any(
+                    part in {".git", ".vs", "__pycache__"}
+                    for part in relative_path.parts
+                ):
+                    continue
+                archive.write(path, Path(PLUGIN_NAME) / relative_path)
+        return buffer.getvalue()
+
     async def download_source(self):
-        plugin_root = Path(__file__).resolve().parent
-        source_archive = self.rules_path.parent / f"{PLUGIN_NAME}-source.zip"
-        with tempfile.NamedTemporaryFile(
-            "wb",
-            dir=source_archive.parent,
-            prefix="source-",
-            suffix=".tmp",
-            delete=False,
-        ) as temporary_file:
-            temporary_path = Path(temporary_file.name)
-
-        try:
-            with zipfile.ZipFile(
-                temporary_path, "w", compression=zipfile.ZIP_DEFLATED
-            ) as archive:
-                for path in plugin_root.rglob("*"):
-                    relative_path = path.relative_to(plugin_root)
-                    if not path.is_file() or any(
-                        part in {".git", ".vs", "__pycache__"}
-                        for part in relative_path.parts
-                    ):
-                        continue
-                    archive.write(path, Path(PLUGIN_NAME) / relative_path)
-            os.replace(temporary_path, source_archive)
-        finally:
-            temporary_path.unlink(missing_ok=True)
-
-        return file_response(
-            source_archive,
-            filename=f"{PLUGIN_NAME}-source.zip",
+        archive = await asyncio.to_thread(
+            self._build_source_archive, Path(__file__).resolve().parent
+        )
+        return stream_response(
+            iter([archive]),
             content_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{PLUGIN_NAME}-source.zip"'},
         )
 
     async def save_rules(self):
@@ -470,7 +482,8 @@ class WordFilterPlugin(Star):
                         "behavior": payload.get(
                             "behavior", self.settings["behavior"]
                         ),
-                    }
+                    },
+                    check_global_duplicates=True,
                 )
                 self._save_settings(settings)
         except ValueError as error:
@@ -500,7 +513,7 @@ class WordFilterPlugin(Star):
         result = self._get_matcher(session_key).find_match(event.message_str or "")
         for pattern in result.timed_out_patterns:
             if pattern not in self._timed_out_patterns:
-                logger.warning(f"正则屏蔽词执行超时，已跳过：{pattern}")
+                logger.warning(f"正则屏蔽词超时或匹配预算耗尽，已跳过：{pattern}")
                 self._timed_out_patterns.add(pattern)
 
         if result.matched_rule is not None:

@@ -1,8 +1,12 @@
 import asyncio
 import importlib
+import io
 import sys
+import tempfile
+import threading
 import types
 import unittest
+import zipfile
 from collections import OrderedDict
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
@@ -27,7 +31,7 @@ def load_plugin():
     util = types.ModuleType("astrbot.api.util")
     util.get_astrbot_plugin_data_path = lambda: None
     web = types.ModuleType("astrbot.api.web")
-    web.error_response = web.file_response = web.json_response = Mock()
+    web.error_response = web.file_response = web.json_response = web.stream_response = Mock()
     web.request = Mock()
     modules = {
         package_name: package,
@@ -171,6 +175,95 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.plugin._save_settings(settings)
         self.assertIs(self.plugin._get_matcher(self.session), matcher)
         self.assertNotIn(self.session, self.plugin.settings["session_rules"])
+
+    async def test_regex_json_preserves_whitespace_for_add_and_delete(self):
+        event = FakeEvent(admin=True)
+        add = '/全局正则 添加 --json " foo " --行为 禁言 --秒 60'
+        self.assertIn("已添加", await self.plugin._process_group_command(event, add, self.session))
+        rule = self.plugin.settings["global_rules"][0]
+        self.assertEqual(rule["pattern"], " foo ")
+        self.assertEqual(rule["behavior"], {"mode": "mute", "mute_duration": 60})
+        delete = '/全局正则 删除 --json " foo "'
+        self.assertIn("已删除", await self.plugin._process_group_command(event, delete, self.session))
+        self.assertEqual(self.plugin.settings["global_rules"], [])
+        self.assertIn("JSON", await self.plugin._process_group_command(
+            event, '/全局正则 添加 --json "bad', self.session
+        ))
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"type": "regex", "pattern": " foo "}],
+        })
+        self.assertIn("已删除", await self.plugin._process_group_command(event, delete, self.session))
+
+    async def test_custom_wake_prefix_command_and_legacy_slash(self):
+        event = FakeEvent("owner")
+        event.is_at_or_wake_command = True
+        self.assertIn("已添加", await self.plugin._process_group_command(
+            event, "屏蔽词 添加 word", self.session
+        ))
+        self.assertIn("已删除", await self.plugin._process_group_command(
+            event, "/屏蔽词 删除 word", self.session
+        ))
+        event.is_at_or_wake_command = False
+        self.assertIsNone(await self.plugin._process_group_command(
+            event, "屏蔽词 添加 word", self.session
+        ))
+        event.is_at_or_wake_command = True
+        event.message_str = "屏蔽词 添加 word"
+        event.plain_result = lambda text: text
+        results = [result async for result in self.plugin.filter_blocked_words(event)]
+        self.assertIn("已添加", results[0])
+        event.stop_event.assert_called_once()
+
+    async def test_settings_conflicts_are_reported_without_saving(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "case_sensitive": True,
+            "global_rules": [
+                {"type": "simple", "pattern": "abc"},
+                {"type": "simple", "pattern": "ABC"},
+            ],
+        })
+        self.module.request.json = AsyncMock(return_value={"case_sensitive": False})
+        self.module.error_response = Mock()
+        await self.plugin.save_rules()
+        self.assertIn("全局规则", self.module.error_response.call_args.args[0])
+        self.plugin._write_settings.assert_not_called()
+        self.assertTrue(self.plugin.settings["case_sensitive"])
+
+    async def test_source_downloads_are_independent_zip_streams(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "main.py").write_text("hello", encoding="utf-8")
+            (root / ".vs").mkdir()
+            (root / ".vs" / "ignored").write_text("ignored", encoding="utf-8")
+            archive = await asyncio.to_thread(self.plugin._build_source_archive, root)
+            with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+                self.assertEqual(zipped.namelist(), [f"{self.module.PLUGIN_NAME}/main.py"])
+                self.assertEqual(zipped.read(zipped.namelist()[0]), b"hello")
+        self.plugin._build_source_archive = Mock(side_effect=[b"one", b"two"])
+        self.module.stream_response = Mock(side_effect=lambda content, **kwargs: (list(content), kwargs))
+        results = await asyncio.gather(self.plugin.download_source(), self.plugin.download_source())
+        self.assertCountEqual([result[0][0] for result in results], [b"one", b"two"])
+        self.assertTrue(all(result[1]["content_type"] == "application/zip" for result in results))
+
+    async def test_source_archive_build_does_not_block_event_loop(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def build_archive(_root):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("archive worker was not released")
+            return b"zip"
+
+        self.plugin._build_source_archive = build_archive
+        self.module.stream_response = Mock()
+        task = asyncio.create_task(self.plugin.download_source())
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            self.assertFalse(task.done())
+        finally:
+            release.set()
+            await task
 
 
 if __name__ == "__main__":

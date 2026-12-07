@@ -1,0 +1,282 @@
+import unittest
+
+from word_filter import (
+    RuleMatcher,
+    add_global_rule,
+    add_global_word,
+    add_session_word,
+    make_group_session_key,
+    normalize_settings,
+    remove_global_word,
+    remove_session_word,
+)
+
+
+class RuleMatcherTests(unittest.TestCase):
+    def make_matcher(self, rules, case_sensitive=False, use_ac_automaton=True):
+        return RuleMatcher(
+            normalize_settings(
+                {
+                    "rules": rules,
+                    "case_sensitive": case_sensitive,
+                    "use_ac_automaton": use_ac_automaton,
+                    "behavior": {"mode": "silent", "reply": ""},
+                }
+            )
+        )
+
+    def test_simple_rule_matches_a_substring(self):
+        matcher = self.make_matcher([{"type": "simple", "pattern": "广告"}])
+        self.assertEqual(
+            matcher.find_match("这是一条广告消息").matched_rule["pattern"], "广告"
+        )
+
+    def test_simple_rule_ignores_case_by_default(self):
+        matcher = self.make_matcher([{"type": "simple", "pattern": "blocked"}])
+        self.assertIsNotNone(matcher.find_match("BLOCKED").matched_rule)
+
+    def test_simple_rule_can_match_case_sensitively(self):
+        matcher = self.make_matcher(
+            [{"type": "simple", "pattern": "blocked"}], case_sensitive=True
+        )
+        self.assertIsNone(matcher.find_match("BLOCKED").matched_rule)
+
+    def test_simple_pattern_casefolding_for_both_matching_modes(self):
+        for use_ac in (True, False):
+            with self.subTest(use_ac_automaton=use_ac):
+                matcher = self.make_matcher(
+                    [{"type": "simple", "pattern": "Straße"}],
+                    use_ac_automaton=use_ac,
+                )
+                self.assertEqual(
+                    matcher.find_match("STRASSE").matched_rule["pattern"], "Straße"
+                )
+                sensitive = self.make_matcher(
+                    [{"type": "simple", "pattern": "Straße"}],
+                    case_sensitive=True,
+                    use_ac_automaton=use_ac,
+                )
+                self.assertIsNone(sensitive.find_match("STRASSE").matched_rule)
+                self.assertIsNotNone(sensitive.find_match("Straße").matched_rule)
+
+    def test_regex_rule_matches_and_respects_case_option(self):
+        insensitive = self.make_matcher([{"type": "regex", "pattern": r"bad\d+"}])
+        self.assertIsNotNone(insensitive.find_match("BAD123").matched_rule)
+        sensitive = self.make_matcher(
+            [{"type": "regex", "pattern": r"bad\d+"}], case_sensitive=True
+        )
+        self.assertIsNone(sensitive.find_match("BAD123").matched_rule)
+
+    def test_invalid_regex_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "无效的正则表达式"):
+            self.make_matcher([{"type": "regex", "pattern": "("}])
+
+    def test_regex_whitespace_is_preserved(self):
+        matcher = self.make_matcher([{"type": "regex", "pattern": " foo "}])
+        self.assertIsNotNone(matcher.find_match("x foo y").matched_rule)
+        self.assertIsNone(matcher.find_match("xfooy").matched_rule)
+
+    def test_pathological_regex_times_out(self):
+        matcher = self.make_matcher([{"type": "regex", "pattern": r"(a+)+$"}])
+        result = matcher.find_match("a" * 5000 + "!")
+        self.assertIsNone(result.matched_rule)
+        self.assertIn("(a+)+$", result.timed_out_patterns)
+
+    def test_regex_timeout_budget_is_configurable_and_bounded(self):
+        settings = normalize_settings({"regex_timeout_ms": 125})
+        self.assertEqual(settings["regex_timeout_ms"], 125)
+        matcher = RuleMatcher(settings)
+        self.assertEqual(matcher.regex_timeout_seconds, 0.125)
+        for budget in [True, 0, 1001, 1.5, "50"]:
+            with self.subTest(budget=budget):
+                with self.assertRaisesRegex(ValueError, "正则匹配时间预算"):
+                    normalize_settings({"regex_timeout_ms": budget})
+
+    def test_rule_behavior_override_is_preserved(self):
+        settings = add_global_rule(
+            normalize_settings({}),
+            "blocked",
+            behavior={"mode": "mute", "mute_duration": 90},
+        )
+        rule = settings["global_rules"][0]
+        self.assertEqual(rule["behavior"], {"mode": "mute", "mute_duration": 90})
+        self.assertEqual(RuleMatcher(settings).find_match("blocked").matched_rule, rule)
+
+    def test_rule_mute_duration_is_validated(self):
+        for duration in [True, 0, 2_592_001, 1.5, "60"]:
+            with self.subTest(duration=duration):
+                with self.assertRaisesRegex(ValueError, "禁言时长"):
+                    add_global_rule(
+                        normalize_settings({}),
+                        "blocked",
+                        behavior={"mode": "mute", "mute_duration": duration},
+                    )
+
+    def test_rule_reply_behavior_requires_global_reply_text(self):
+        with self.assertRaisesRegex(ValueError, "请先设置全局提示内容"):
+            add_global_rule(
+                normalize_settings({}), "blocked", behavior={"mode": "reply"}
+            )
+
+    def test_automaton_building_follows_manual_toggle(self):
+        rules = [{"type": "simple", "pattern": "blocked"}]
+        enabled = self.make_matcher(rules, use_ac_automaton=True)
+        disabled = self.make_matcher(rules, use_ac_automaton=False)
+        self.assertIsNotNone(enabled._automaton)
+        self.assertIsNone(disabled._automaton)
+        self.assertIsNotNone(enabled.find_match("blocked").matched_rule)
+        self.assertIsNotNone(disabled.find_match("blocked").matched_rule)
+
+    def test_automaton_finds_suffix_and_overlapping_rules(self):
+        rules = [
+            {"type": "simple", "pattern": word}
+            for word in ["he", "she", "his", "hers", "her", "ers", "is", "s"]
+        ]
+        matcher = self.make_matcher(rules)
+        self.assertIsNotNone(matcher.find_match("ushers").matched_rule)
+
+    def test_regex_is_not_added_to_automaton(self):
+        rules = [{"type": "simple", "pattern": f"word{i}"} for i in range(7)]
+        rules.append({"type": "regex", "pattern": r"regex\d+"})
+        matcher = self.make_matcher(rules)
+        self.assertIsNotNone(matcher._automaton)
+        self.assertEqual(len(matcher._simple_rules), 7)
+        self.assertEqual(len(matcher._regex_rules), 1)
+        self.assertIsNotNone(matcher.find_match("regex123").matched_rule)
+
+    def test_settings_validate_and_require_reply_text(self):
+        with self.assertRaisesRegex(ValueError, "提示内容不能为空"):
+            normalize_settings(
+                {
+                    "rules": [],
+                    "behavior": {"mode": "reply", "reply": "  "},
+                }
+            )
+
+    def test_all_post_match_behavior_modes_are_supported(self):
+        modes = [
+            "silent",
+            "reply",
+            "recall",
+            "mute",
+            "kick",
+            "recall_mute_kick",
+        ]
+        for mode in modes:
+            with self.subTest(mode=mode):
+                settings = normalize_settings(
+                    {
+                        "behavior": {
+                            "mode": mode,
+                            "reply": "提示" if mode == "reply" else "",
+                        }
+                    }
+                )
+                self.assertEqual(settings["behavior"]["mode"], mode)
+                self.assertEqual(settings["behavior"]["mute_duration"], 600)
+
+    def test_mute_duration_must_be_a_bounded_integer(self):
+        for duration in [True, 0, 2_592_001, 1.5, "600"]:
+            with self.subTest(duration=duration):
+                with self.assertRaisesRegex(ValueError, "禁言时长"):
+                    normalize_settings(
+                        {"behavior": {"mode": "mute", "mute_duration": duration}}
+                    )
+
+    def test_malformed_rule_type_returns_validation_error(self):
+        with self.assertRaisesRegex(ValueError, "作用域不支持"):
+            normalize_settings({"rules": [{"type": [], "pattern": "x"}]})
+
+    def test_legacy_rules_migrate_to_global_scope(self):
+        settings = normalize_settings(
+            {"rules": [{"type": "simple", "pattern": "legacy"}]}
+        )
+        self.assertEqual(settings["global_rules"][0]["pattern"], "legacy")
+        self.assertEqual(settings["session_rules"], {})
+
+    def test_session_rules_are_isolated_by_group_and_bot(self):
+        first = make_group_session_key("onebot", "bot-a", "group-1")
+        another_group = make_group_session_key("onebot", "bot-a", "group-2")
+        another_bot = make_group_session_key("onebot", "bot-b", "group-1")
+        self.assertNotEqual(first, another_group)
+        self.assertNotEqual(first, another_bot)
+
+    def test_global_and_same_session_rules_cannot_duplicate(self):
+        settings = normalize_settings(
+            {"global_rules": [{"type": "simple", "pattern": "blocked"}]}
+        )
+        with self.assertRaisesRegex(ValueError, "已存在"):
+            add_session_word(settings, "group-a", "BLOCKED")
+        with self.assertRaisesRegex(ValueError, "已存在"):
+            add_global_word(
+                normalize_settings(
+                    {
+                        "session_rules": {
+                            "group-a": [{"type": "simple", "pattern": "blocked"}]
+                        }
+                    }
+                ),
+                "BLOCKED",
+            )
+
+    def test_session_words_can_repeat_in_different_groups(self):
+        first = make_group_session_key("onebot", "bot", "group-a")
+        second = make_group_session_key("onebot", "bot", "group-b")
+        settings = add_session_word(normalize_settings({}), first, "blocked")
+        settings = add_session_word(settings, second, "blocked")
+        self.assertIn(first, settings["session_rules"])
+        self.assertIn(second, settings["session_rules"])
+
+    def test_matcher_combines_global_and_current_session_rules(self):
+        settings = normalize_settings(
+            {"global_rules": [{"type": "simple", "pattern": "global"}]}
+        )
+        settings = add_session_word(settings, "group-a", "local")
+        matcher = RuleMatcher(settings, settings["session_rules"]["group-a"])
+        self.assertIsNotNone(matcher.find_match("global hit").matched_rule)
+        self.assertIsNotNone(matcher.find_match("local hit").matched_rule)
+        self.assertIsNone(matcher.find_match("other hit").matched_rule)
+
+    def test_add_and_remove_global_and_session_rules(self):
+        settings = add_global_word(normalize_settings({}), "global")
+        settings = add_session_word(settings, "group", "local")
+        settings = remove_global_word(settings, "global")
+        settings = remove_session_word(settings, "group", "local")
+        self.assertEqual(settings["global_rules"], [])
+        self.assertEqual(settings["session_rules"], {})
+
+    def test_session_scope_rejects_regular_expressions(self):
+        with self.assertRaisesRegex(ValueError, "作用域不支持"):
+            normalize_settings(
+                {
+                    "session_rules": {
+                        "group": [{"type": "regex", "pattern": "blocked"}]
+                    }
+                }
+            )
+
+    def test_regex_escape_case_is_not_normalized_as_duplicate(self):
+        settings = normalize_settings(
+            {"global_rules": [{"type": "regex", "pattern": r"\D+"}]}
+        )
+        updated = add_global_word(settings, r"\d+")
+        self.assertEqual(len(updated["global_rules"]), 2)
+
+    def test_total_rule_limit_includes_all_scopes(self):
+        rules = [
+            {"type": "simple", "pattern": f"word-{index}"}
+            for index in range(500)
+        ]
+        with self.assertRaisesRegex(ValueError, "总数不能超过"):
+            normalize_settings(
+                {
+                    "global_rules": rules,
+                    "session_rules": {
+                        "group": [{"type": "simple", "pattern": "session-word"}]
+                    },
+                }
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

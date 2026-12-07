@@ -1,0 +1,14 @@
+{
+  "blocked_words": {
+    "type": "list",
+    "description": "旧版兼容全局屏蔽词",
+    "hint": "仅在首次创建规则 JSON 时导入。后续请在插件的“屏蔽规则设置”页面管理规则。",
+    "default": []
+  },
+  "case_sensitive": {
+    "type": "bool",
+    "description": "旧版兼容：区分大小写",
+    "hint": "仅在首次创建规则 JSON 时导入。后续请在插件的“屏蔽规则设置”页面管理规则。",
+    "default": false
+  }
+}

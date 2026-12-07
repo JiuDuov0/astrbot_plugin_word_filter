@@ -1,0 +1,497 @@
+import asyncio
+import json
+import os
+import re
+import sys
+import tempfile
+import zipfile
+from collections import OrderedDict
+from pathlib import Path
+
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.star import Context, Star
+from astrbot.api.util import get_astrbot_plugin_data_path
+from astrbot.api.web import error_response, file_response, json_response, request
+
+from word_filter import (
+    RuleMatcher,
+    add_global_rule,
+    add_session_word,
+    make_group_session_key,
+    normalize_settings,
+    remove_global_rule,
+    remove_session_word,
+)
+
+PLUGIN_NAME = "astrbot_plugin_word_filter"
+COMMAND_BEHAVIOR_MODES = {
+    "静默": "silent",
+    "回复": "reply",
+    "撤回": "recall",
+    "禁言": "mute",
+    "踢出": "kick",
+    "撤回禁言踢出": "recall_mute_kick",
+}
+COMMAND_BEHAVIOR_LABELS = {value: key for key, value in COMMAND_BEHAVIOR_MODES.items()}
+COMMAND_USAGE = "可选参数：--行为 静默|回复|撤回|禁言|踢出|撤回禁言踢出 [--秒 秒数]"
+
+
+def _format_rule_behavior(rule: dict) -> str:
+    behavior = rule.get("behavior")
+    if not behavior:
+        return ""
+    label = COMMAND_BEHAVIOR_LABELS[behavior["mode"]]
+    duration = behavior.get("mute_duration")
+    suffix = f"，{duration} 秒" if duration is not None else ""
+    return f"（行为：{label}{suffix}）"
+
+
+def _parse_rule_command_options(value: str) -> tuple[str, dict | None]:
+    marker = re.search(r"\s+--行为\s+", value)
+    if marker is None:
+        if "--行为" in value or "--秒" in value:
+            raise ValueError(f"命令参数格式错误。{COMMAND_USAGE}")
+        return value.strip(), None
+
+    pattern = value[: marker.start()].rstrip()
+    options = value[marker.end() :].strip()
+    match = re.fullmatch(r"(\S+)(?:\s+--秒\s+(\S+))?", options)
+    if not pattern or match is None:
+        raise ValueError(f"命令参数格式错误。{COMMAND_USAGE}")
+    mode = COMMAND_BEHAVIOR_MODES.get(match.group(1))
+    if mode is None:
+        raise ValueError(f"不支持的行为，请选择：{'、'.join(COMMAND_BEHAVIOR_MODES)}")
+
+    behavior = {"mode": mode}
+    duration_text = match.group(2)
+    if duration_text is not None:
+        if mode not in {"mute", "recall_mute_kick"}:
+            raise ValueError("只有禁言或撤回禁言踢出行为可以设置秒数")
+        try:
+            behavior["mute_duration"] = int(duration_text)
+        except ValueError as error:
+            raise ValueError("禁言秒数必须是整数") from error
+    return pattern, behavior
+
+
+class WordFilterPlugin(Star):
+    def __init__(self, context: Context, config: AstrBotConfig):
+        super().__init__(context)
+        self.rules_path = (
+            Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME / "rules.json"
+        )
+        self.rules_path.parent.mkdir(parents=True, exist_ok=True)
+        self._timed_out_patterns: set[str] = set()
+        self._reported_action_failures: set[tuple[str, str]] = set()
+        self._settings_lock = asyncio.Lock()
+
+        if self.rules_path.exists():
+            self.settings = self._read_settings()
+        else:
+            self.settings = self._migrate_legacy_config(config)
+            self._write_settings(self.settings)
+
+        self._matcher_cache = OrderedDict()
+        context.register_web_api(
+            f"/{PLUGIN_NAME}/rules",
+            self.get_rules,
+            ["GET"],
+            "Get word filter rules",
+        )
+        context.register_web_api(
+            f"/{PLUGIN_NAME}/rules/save",
+            self.save_rules,
+            ["POST"],
+            "Save word filter rules",
+        )
+        context.register_web_api(
+            f"/{PLUGIN_NAME}/source",
+            self.download_source,
+            ["GET"],
+            "Download plugin source code",
+        )
+
+    def _migrate_legacy_config(self, config: AstrBotConfig) -> dict:
+        legacy_words = config.get("blocked_words", [])
+        if not isinstance(legacy_words, list):
+            legacy_words = []
+        return normalize_settings(
+            {
+                "rules": [
+                    {"type": "simple", "pattern": word}
+                    for word in legacy_words
+                    if isinstance(word, str)
+                ],
+                "case_sensitive": config.get("case_sensitive", False),
+                "behavior": {"mode": "silent", "reply": ""},
+            }
+        )
+
+    def _read_settings(self) -> dict:
+        with self.rules_path.open("r", encoding="utf-8") as settings_file:
+            return normalize_settings(json.load(settings_file))
+
+    def _write_settings(self, settings: dict) -> None:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=self.rules_path.parent,
+            prefix="rules-",
+            suffix=".tmp",
+            delete=False,
+        ) as settings_file:
+            temporary_path = Path(settings_file.name)
+            json.dump(settings, settings_file, ensure_ascii=False, indent=2)
+            settings_file.write("\n")
+            settings_file.flush()
+            os.fsync(settings_file.fileno())
+        try:
+            os.replace(temporary_path, self.rules_path)
+        except OSError:
+            temporary_path.unlink(missing_ok=True)
+            raise
+
+    async def get_rules(self):
+        return json_response(self.settings)
+
+    def _save_settings(self, settings: dict) -> None:
+        self._write_settings(settings)
+        self.settings = settings
+        self._matcher_cache.clear()
+        self._timed_out_patterns.clear()
+
+    def _get_matcher(self, session_key: str) -> RuleMatcher:
+        matcher = self._matcher_cache.get(session_key)
+        if matcher is not None:
+            self._matcher_cache.move_to_end(session_key)
+            return matcher
+
+        matcher = RuleMatcher(
+            self.settings, self.settings["session_rules"].get(session_key, [])
+        )
+        self._matcher_cache[session_key] = matcher
+        if len(self._matcher_cache) > 128:
+            self._matcher_cache.popitem(last=False)
+        return matcher
+
+    @filter.llm_tool(name="add_session_blocked_word")
+    async def llm_add_session_word(self, event: AstrMessageEvent, word: str) -> str:
+        """Add a simple blocked word to the current group only.
+
+        Args:
+            word(string): The exact word or phrase to block in the current group.
+        """
+        group_id = event.get_group_id()
+        if not group_id:
+            return "当前会话不是群聊，无法添加群会话屏蔽词。"
+
+        session_key = make_group_session_key(
+            event.get_platform_name(),
+            str(event.message_obj.self_id),
+            str(group_id),
+        )
+        try:
+            async with self._settings_lock:
+                settings = add_session_word(self.settings, session_key, word)
+                self._save_settings(settings)
+        except ValueError as error:
+            return str(error)
+        return "已添加本群会话屏蔽词。"
+
+    @filter.llm_tool(name="add_global_blocked_word")
+    async def llm_add_global_word(self, event: AstrMessageEvent, word: str) -> str:
+        """Add a simple blocked word globally; only AstrBot administrators may use it.
+
+        Args:
+            word(string): The exact word or phrase to block in every group.
+        """
+        if not event.is_admin():
+            return "权限不足：只有 AstrBot 管理员可以添加全局屏蔽词。"
+
+        try:
+            async with self._settings_lock:
+                settings = add_global_rule(self.settings, word, "simple")
+                self._save_settings(settings)
+        except ValueError as error:
+            return str(error)
+        return "已添加全局屏蔽词。"
+
+    async def _call_group_action(self, event, action: str, **params) -> None:
+        bot = getattr(event, "bot", None)
+        call_action = getattr(bot, "call_action", None)
+        if not callable(call_action):
+            call_action = getattr(getattr(bot, "api", None), "call_action", None)
+        if not callable(call_action):
+            raise RuntimeError("当前平台适配器未提供 OneBot action 接口")
+
+        result = await call_action(action, **params)
+        if isinstance(result, dict):
+            status = result.get("status")
+            retcode = result.get("retcode")
+            if status is not None and status not in {"ok", "success"}:
+                raise RuntimeError(str(result.get("message", status)))
+            if retcode is not None:
+                try:
+                    retcode = int(retcode)
+                except (TypeError, ValueError) as error:
+                    raise RuntimeError("平台接口返回了无效状态") from error
+                if retcode != 0:
+                    raise RuntimeError(str(result.get("message", f"retcode={retcode}")))
+
+    async def _execute_behavior_actions(
+        self, event, mode: str, mute_duration: int | None = None
+    ) -> None:
+        group_id = event.get_group_id()
+        user_id = event.get_sender_id()
+        message_id = getattr(event.message_obj, "message_id", None)
+        if mute_duration is None:
+            mute_duration = self.settings["behavior"]["mute_duration"]
+        actions = {
+            "recall": [("撤回", "delete_msg", {"message_id": message_id})],
+            "mute": [
+                (
+                    "禁言",
+                    "set_group_ban",
+                    {
+                        "group_id": group_id,
+                        "user_id": user_id,
+                        "duration": mute_duration,
+                    },
+                )
+            ],
+            "kick": [
+                ("踢出", "set_group_kick", {"group_id": group_id, "user_id": user_id})
+            ],
+            "recall_mute_kick": [
+                ("撤回", "delete_msg", {"message_id": message_id}),
+                (
+                    "禁言",
+                    "set_group_ban",
+                    {
+                        "group_id": group_id,
+                        "user_id": user_id,
+                        "duration": mute_duration,
+                    },
+                ),
+                (
+                    "踢出",
+                    "set_group_kick",
+                    {"group_id": group_id, "user_id": user_id},
+                ),
+            ],
+        }.get(mode, [])
+
+        platform_name = str(event.get_platform_name())
+        for label, action, params in actions:
+            failure_key = (platform_name, action)
+            try:
+                if any(value is None or value == "" for value in params.values()):
+                    raise RuntimeError("缺少执行操作所需的群、用户或消息标识")
+                await self._call_group_action(event, action, **params)
+            except Exception as error:
+                if failure_key not in self._reported_action_failures:
+                    self._reported_action_failures.add(failure_key)
+                    logger.warning(
+                        f"屏蔽命中后执行{label}失败（{platform_name}）：{str(error)[:300]}"
+                    )
+            else:
+                self._reported_action_failures.discard(failure_key)
+
+    async def _process_group_command(
+        self, event: AstrMessageEvent, text: str, session_key: str
+    ):
+        parts = text.strip().split(maxsplit=2)
+        if not parts:
+            return None
+
+        command = parts[0]
+        if command == "/屏蔽词":
+            if len(parts) < 2:
+                return f"用法：/屏蔽词 添加 <词语>、/屏蔽词 删除 <词语>、/屏蔽词 列表；添加可带 {COMMAND_USAGE}"
+            action = parts[1]
+            if action == "列表":
+                words = [
+                    rule["pattern"] + _format_rule_behavior(rule)
+                    for rule in self.settings["session_rules"].get(session_key, [])
+                ]
+                return "本群会话屏蔽词：" + ("、".join(words) if words else "暂无")
+            if action not in {"添加", "删除"}:
+                return f"用法：/屏蔽词 添加 <词语>、/屏蔽词 删除 <词语>、/屏蔽词 列表；添加可带 {COMMAND_USAGE}"
+            if len(parts) < 3 or not parts[2].strip():
+                return f"请提供要{action}的词语。"
+            try:
+                pattern, rule_behavior = (
+                    _parse_rule_command_options(parts[2])
+                    if action == "添加"
+                    else (parts[2].strip(), None)
+                )
+                if rule_behavior is not None and not event.is_admin():
+                    return "只有 AstrBot 管理员可以为群会话规则设置单独行为。"
+                async with self._settings_lock:
+                    settings = (
+                        add_session_word(
+                            self.settings, session_key, pattern, rule_behavior
+                        )
+                        if action == "添加"
+                        else remove_session_word(self.settings, session_key, pattern)
+                    )
+                    self._save_settings(settings)
+            except ValueError as error:
+                return str(error)
+            behavior_info = (
+                _format_rule_behavior({"behavior": rule_behavior})
+                if action == "添加"
+                else ""
+            )
+            return f"已{action}本群会话屏蔽词。{behavior_info}"
+
+        if command not in {"/全局屏蔽词", "/全局正则"}:
+            return None
+        if len(parts) < 2:
+            return "用法：/全局屏蔽词 添加|删除 <词语>；/全局正则 添加|删除 <表达式>"
+        if not event.is_admin():
+            return "只有 AstrBot 管理员可以管理全局屏蔽规则。"
+
+        action = parts[1]
+        rule_type = "regex" if command == "/全局正则" else "simple"
+        if action == "列表":
+            rules = [
+                f"{'正则' if rule['type'] == 'regex' else '简单'}："
+                f"{rule['pattern']}{_format_rule_behavior(rule)}"
+                for rule in self.settings["global_rules"]
+            ]
+            return "全局屏蔽规则：" + ("；".join(rules) if rules else "暂无")
+        if action not in {"添加", "删除"}:
+            return f"用法：/全局屏蔽词 添加|删除 <词语>；/全局正则 添加|删除 <表达式>；添加可带 {COMMAND_USAGE}"
+        if len(parts) < 3 or not parts[2].strip():
+            return f"请提供要{action}的规则内容。"
+        try:
+            pattern, rule_behavior = (
+                _parse_rule_command_options(parts[2])
+                if action == "添加"
+                else (parts[2].strip(), None)
+            )
+            async with self._settings_lock:
+                settings = (
+                    add_global_rule(self.settings, pattern, rule_type, rule_behavior)
+                    if action == "添加"
+                    else remove_global_rule(self.settings, pattern, rule_type)
+                )
+                self._save_settings(settings)
+        except ValueError as error:
+            return str(error)
+        behavior_info = (
+            _format_rule_behavior({"behavior": rule_behavior})
+            if action == "添加"
+            else ""
+        )
+        return f"已{action}全局屏蔽规则。{behavior_info}"
+
+    async def download_source(self):
+        plugin_root = Path(__file__).resolve().parent
+        source_archive = self.rules_path.parent / f"{PLUGIN_NAME}-source.zip"
+        with tempfile.NamedTemporaryFile(
+            "wb",
+            dir=source_archive.parent,
+            prefix="source-",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+
+        try:
+            with zipfile.ZipFile(
+                temporary_path, "w", compression=zipfile.ZIP_DEFLATED
+            ) as archive:
+                for path in plugin_root.rglob("*"):
+                    relative_path = path.relative_to(plugin_root)
+                    if not path.is_file() or any(
+                        part in {".git", ".vs", "__pycache__"}
+                        for part in relative_path.parts
+                    ):
+                        continue
+                    archive.write(path, Path(PLUGIN_NAME) / relative_path)
+            os.replace(temporary_path, source_archive)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+        return file_response(
+            source_archive,
+            filename=f"{PLUGIN_NAME}-source.zip",
+            content_type="application/zip",
+        )
+
+    async def save_rules(self):
+        payload = await request.json(default=None)
+        if not isinstance(payload, dict):
+            return error_response("设置内容必须是 JSON 对象", status_code=400)
+        try:
+            async with self._settings_lock:
+                settings = normalize_settings(
+                    {
+                        **self.settings,
+                        "case_sensitive": payload.get(
+                            "case_sensitive", self.settings["case_sensitive"]
+                        ),
+                        "use_ac_automaton": payload.get(
+                            "use_ac_automaton", self.settings["use_ac_automaton"]
+                        ),
+                        "regex_timeout_ms": payload.get(
+                            "regex_timeout_ms", self.settings["regex_timeout_ms"]
+                        ),
+                        "behavior": payload.get(
+                            "behavior", self.settings["behavior"]
+                        ),
+                    }
+                )
+                self._save_settings(settings)
+        except ValueError as error:
+            return error_response(str(error), status_code=400)
+
+        return json_response({"saved": True, "settings": settings})
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=sys.maxsize)
+    async def filter_blocked_words(self, event: AstrMessageEvent):
+        group_id = event.get_group_id()
+        if not group_id:
+            return
+
+        session_key = make_group_session_key(
+            event.get_platform_name(),
+            str(event.message_obj.self_id),
+            str(group_id),
+        )
+        command_reply = await self._process_group_command(
+            event, event.message_str or "", session_key
+        )
+        if command_reply is not None:
+            event.stop_event()
+            yield event.plain_result(command_reply)
+            return
+
+        result = self._get_matcher(session_key).find_match(event.message_str or "")
+        for pattern in result.timed_out_patterns:
+            if pattern not in self._timed_out_patterns:
+                logger.warning(f"正则屏蔽词执行超时，已跳过：{pattern}")
+                self._timed_out_patterns.add(pattern)
+
+        if result.matched_rule is not None:
+            scope = (
+                "全局"
+                if result.matched_rule in self.settings["global_rules"]
+                else "本群会话"
+            )
+            logger.info(
+                f"已拦截命中{scope}屏蔽规则「{result.matched_rule['pattern']}」的消息"
+            )
+            event.stop_event()
+            rule_behavior = result.matched_rule.get("behavior", {})
+            mode = rule_behavior.get("mode", self.settings["behavior"]["mode"])
+            mute_duration = rule_behavior.get(
+                "mute_duration", self.settings["behavior"]["mute_duration"]
+            )
+            if mode == "reply":
+                yield event.plain_result(self.settings["behavior"]["reply"])
+            elif mode != "silent":
+                await self._execute_behavior_actions(event, mode, mute_duration)

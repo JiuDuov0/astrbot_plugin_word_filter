@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>屏蔽规则设置</title>
+    <style>
+      :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+      body { margin: 0; padding: 24px; color: var(--color-text, inherit); background: var(--color-background, transparent); }
+      main { max-width: 860px; margin: 0 auto; }
+      h1 { margin-top: 0; }
+      .card { padding: 18px; margin: 16px 0; border: 1px solid var(--color-border, #8886); border-radius: 12px; background: var(--color-surface, transparent); }
+      .rules { display: grid; gap: 10px; }
+      .rule { display: grid; grid-template-columns: minmax(130px, 180px) minmax(0, 1fr) auto; gap: 10px; align-items: center; }
+      input, select, textarea, button { font: inherit; color: inherit; }
+      input, select, textarea { box-sizing: border-box; width: 100%; padding: 9px; border: 1px solid var(--color-border, #8888); border-radius: 7px; background: var(--color-background, transparent); }
+      textarea { min-height: 92px; resize: vertical; }
+      button { padding: 9px 14px; border: 1px solid var(--color-border, #8888); border-radius: 7px; background: var(--color-surface, transparent); cursor: pointer; }
+      button.primary { color: white; border-color: #2563eb; background: #2563eb; }
+      button.danger { color: #dc2626; }
+      .toolbar, .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+      .actions { justify-content: flex-end; margin-top: 16px; }
+      .field { display: grid; gap: 7px; margin: 12px 0; }
+      .hint, #status { color: var(--color-secondary-text, #888); font-size: 0.92rem; }
+      #status.error { color: #dc2626; }
+      #status.success { color: #16a34a; }
+      .legal { font-size: 0.85rem; }
+      @media (max-width: 620px) { body { padding: 14px; } .rule { grid-template-columns: 1fr; } }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>屏蔽规则设置</h1>
+      <p class="hint">简单屏蔽按子串匹配；正则屏蔽按正则表达式匹配。规则保存在插件 JSON 数据文件中。</p>
+
+      <section class="card">
+        <h2>匹配设置</h2>
+        <label class="field"><span><input id="use-ac" type="checkbox" style="width:auto" /> 启用 AC 自动机加速简单屏蔽词</span></label>
+        <label class="field"><span><input id="case-sensitive" type="checkbox" style="width:auto" /> 区分大小写</span></label>
+        <label class="field">
+          <span>正则匹配时间预算（毫秒）</span>
+          <input id="regex-timeout" type="number" min="1" max="1000" step="1" value="50" />
+          <span class="hint">每条消息的所有正则规则共用此预算；默认 50 毫秒，可设置 1–1000 毫秒。超时规则会跳过。</span>
+        </label>
+        <p class="hint">AC 自动机由此选项手动启用；关闭后简单词使用逐条匹配。正则规则始终独立匹配，不使用 AC 自动机。</p>
+      </section>
+
+      <section class="card">
+        <h2>全局屏蔽规则（只读）</h2>
+        <p class="hint">只有 AstrBot 管理员可以在群聊中添加或删除全局规则。</p>
+        <div id="global-rules" class="rules"></div>
+      </section>
+
+      <section class="card">
+        <h2>群会话屏蔽词（只读）</h2>
+        <p class="hint">群内任何人都可以添加或删除本群的会话词。私聊不会启用屏蔽，也不能管理规则。</p>
+        <div id="session-rules" class="rules"></div>
+      </section>
+
+      <section class="card">
+        <h2>群聊管理指令</h2>
+        <p><code>/屏蔽词 添加 &lt;词语&gt;</code>、<code>/屏蔽词 删除 &lt;词语&gt;</code>、<code>/屏蔽词 列表</code></p>
+        <p><code>/全局屏蔽词 添加|删除 &lt;词语&gt;</code>、<code>/全局正则 添加|删除 &lt;表达式&gt;</code>、<code>/全局屏蔽词 列表</code>（仅 AstrBot 管理员）</p>
+        <p>添加时可为单条规则指定行为：在规则内容末尾添加 <code>--行为 禁言 --秒 60</code>。行为可选静默、回复、撤回、禁言、踢出或撤回禁言踢出；回复使用下方设置的提示内容，秒数只用于禁言行为。未指定时沿用下方的全局命中行为和禁言时长。群会话规则的单独行为仅 AstrBot 管理员可设置。</p>
+        <p class="hint">支持 LLM 工具调用：模型可通过 <code>add_session_blocked_word</code> 添加当前群屏蔽词，通过 <code>add_global_blocked_word</code> 添加全局屏蔽词；全局工具会验证 AstrBot 管理员权限。私聊中不能添加群会话词。</p>
+      </section>
+
+      <section class="card">
+        <h2>命中后的行为</h2>
+        <label class="field">
+          <span>处理方式</span>
+          <select id="behavior">
+            <option value="silent">静默（仅拦截）</option>
+            <option value="reply">回复（拦截并发送提示）</option>
+            <option value="recall">撤回命中消息</option>
+            <option value="mute">禁言发言者</option>
+            <option value="kick">踢出发言者</option>
+            <option value="recall_mute_kick">撤回、禁言并踢出</option>
+          </select>
+        </label>
+        <label class="field" id="reply-field" hidden>
+          <span>提示内容</span>
+          <textarea id="reply" maxlength="1000" placeholder="请输入要发送给用户的提示"></textarea>
+        </label>
+        <label class="field" id="mute-duration-field" hidden>
+          <span>禁言时长（秒）</span>
+          <input id="mute-duration" type="number" min="1" max="2592000" step="1" value="600" />
+          <span class="hint">默认 600 秒；禁言或“撤回、禁言并踢出”时生效。</span>
+        </label>
+        <p class="hint">命中后始终先静默拦截，再尝试执行所选操作。管理操作目前通过 OneBot action 接口执行；操作失败只在 AstrBot 控制台记录一次，不会向群内发送错误提示。</p>
+      </section>
+
+      <div class="actions">
+        <span id="status" role="status" aria-live="polite"></span>
+        <button id="save" class="primary" type="button">保存设置</button>
+      </div>
+
+      <footer class="card legal">
+        © 2026 JiuDuo · AGPL-3.0-or-later。软件按“原样”提供，不附带任何担保；你可以依照许可证传播本程序。
+        <a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noreferrer">查看许可证</a>
+        <button id="get-source" type="button">下载本插件源代码</button>
+      </footer>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

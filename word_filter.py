@@ -262,6 +262,17 @@ def set_rule_behavior(settings: dict, rule_id: str, behavior: dict | None) -> di
     return normalize_settings(normalized)
 
 
+def _merge_session_rules(settings: dict, key: tuple[str, str]) -> None:
+    settings["session_rules"] = {
+        session_key: remaining
+        for session_key, rules in settings["session_rules"].items()
+        if (remaining := [
+            existing for existing in rules
+            if _rule_key(existing, settings["case_sensitive"]) != key
+        ])
+    }
+
+
 def add_global_rule(
     settings: dict,
     pattern: str,
@@ -282,14 +293,7 @@ def add_global_rule(
         for existing in normalized["global_rules"]
     ):
         raise ValueError("该规则已存在于全局规则中")
-    normalized["session_rules"] = {
-        session_key: remaining
-        for session_key, rules in normalized["session_rules"].items()
-        if (remaining := [
-            existing for existing in rules
-            if _rule_key(existing, normalized["case_sensitive"]) != key
-        ])
-    }
+    _merge_session_rules(normalized, key)
     normalized["global_rules"].append(candidate)
     return normalize_settings(normalized)
 
@@ -384,7 +388,12 @@ def update_rule(
     rule = {"id": rule_id, "type": rule_type, "pattern": pattern}
     if behavior is not None:
         rule["behavior"] = behavior
-    rules[index] = rule
+    candidate = _normalize_rule_list(
+        [rule], normalized["case_sensitive"], allow_regex=session_key is None
+    )[0]
+    rules[index] = candidate
+    if session_key is None:
+        _merge_session_rules(normalized, _rule_key(candidate, normalized["case_sensitive"]))
     return normalize_settings(normalized)
 
 

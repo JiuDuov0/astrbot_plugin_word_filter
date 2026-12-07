@@ -661,6 +661,14 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.plugin._matcher_cache), 0)
             self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
 
+            self.module.request.json.return_value = {"id": "first", "type": "simple", "pattern": "merged", "behavior": {"mode": "mute"}}
+            result = await self.plugin.update_rule()
+            self.assertIn("已合并 1 条", result["merge_info"])
+            self.assertNotIn("other", self.plugin.settings["session_rules"])
+            self.assertEqual(self.plugin.settings["global_rules"][0], {"id": "first", "type": "simple", "pattern": "merged", "behavior": {"mode": "mute"}})
+            self.assertEqual(self.plugin._get_matcher("other").find_match("merged").matched_rule["id"], "first")
+            self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
+
             self.module.request.json.return_value = {"id": "local"}
             other_matcher = self.plugin._get_matcher("other")
             await self.plugin.delete_rule()
@@ -669,6 +677,29 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.module.request.json.return_value = {"id": "first"}
             await self.plugin.delete_rule()
             self.assertEqual([rule["id"] for rule in self.plugin.settings["global_rules"]], ["second"])
+            self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
+
+    async def test_global_pattern_update_merges_sessions_and_reports_count(self):
+        self.module.json_response = lambda data: data
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"id": "global", "type": "simple", "pattern": "广告"}],
+            "session_rules": {
+                self.session: [{"id": "local", "type": "simple", "pattern": "代练", "behavior": {"mode": "kick"}}],
+                "other": [{"id": "other", "type": "simple", "pattern": "代练"}],
+            },
+        })
+        self.module.request.json = AsyncMock(return_value={
+            "id": "global", "type": "simple", "pattern": "代练", "behavior": {"mode": "mute"},
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            self.plugin.rules_path = Path(directory) / "rules.json"
+            self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
+            result = await self.plugin.update_rule()
+            self.assertTrue(result["saved"])
+            self.assertIn("已合并 2 条", result["merge_info"])
+            self.assertEqual(result["settings"]["session_rules"], {})
+            self.assertEqual(result["settings"]["global_rules"][0]["id"], "global")
+            self.assertEqual(self.plugin._get_matcher(self.session).find_match("代练").matched_rule["behavior"], {"mode": "mute"})
             self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
 
     async def test_update_delete_rule_api_rejects_bad_requests_and_failed_writes(self):
@@ -682,7 +713,6 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             None, {}, {"id": "one", "type": "simple", "pattern": "new"},
             {"id": "missing", "type": "simple", "pattern": "new", "behavior": None},
             {"id": "one", "type": "simple", "pattern": "two", "behavior": None},
-            {"id": "one", "type": "simple", "pattern": "LOCAL", "behavior": None},
             {"id": "local", "type": "regex", "pattern": "new", "behavior": None},
             {"id": "local", "type": "simple", "pattern": "two", "behavior": None},
             {"id": "one", "type": "regex", "pattern": "(", "behavior": None},

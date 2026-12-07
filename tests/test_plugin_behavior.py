@@ -653,8 +653,8 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
             self.module.request.json.return_value = {"id": "first", "type": "regex", "pattern": "merged", "behavior": None}
             result = await self.plugin.update_rule()
-            self.assertIn("已合并 1 条", result["merge_info"])
-            self.assertNotIn("other", self.plugin.settings["session_rules"])
+            self.assertEqual(result["merge_info"], "")
+            self.assertEqual(self.plugin.settings["session_rules"]["other"][0]["id"], "merge")
             self.assertEqual([rule["id"] for rule in self.plugin.settings["global_rules"]], ["first", "second"])
             self.assertEqual(self.plugin.settings["global_rules"][0]["type"], "regex")
             self.assertNotIn("behavior", self.plugin.settings["global_rules"][0])
@@ -682,6 +682,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             None, {}, {"id": "one", "type": "simple", "pattern": "new"},
             {"id": "missing", "type": "simple", "pattern": "new", "behavior": None},
             {"id": "one", "type": "simple", "pattern": "two", "behavior": None},
+            {"id": "one", "type": "simple", "pattern": "LOCAL", "behavior": None},
             {"id": "local", "type": "regex", "pattern": "new", "behavior": None},
             {"id": "local", "type": "simple", "pattern": "two", "behavior": None},
             {"id": "one", "type": "regex", "pattern": "(", "behavior": None},

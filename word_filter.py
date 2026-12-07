@@ -29,11 +29,11 @@ class MatchResult:
     timed_out_patterns: tuple[str, ...] = ()
 
 
-def _rule_key(rule: dict, case_sensitive: bool) -> str:
+def _rule_key(rule: dict, case_sensitive: bool) -> tuple[str, str]:
     pattern = rule["pattern"]
-    if rule["type"] == "regex" or case_sensitive:
-        return pattern
-    return pattern.casefold()
+    if rule["type"] != "regex" and not case_sensitive:
+        pattern = pattern.casefold()
+    return rule["type"], pattern
 
 
 def normalize_settings(payload: object) -> dict:
@@ -357,15 +357,12 @@ def add_session_word(
 
 def remove_session_word(settings: dict, session_key: str, word: str) -> dict:
     normalized = normalize_settings(settings)
-    key = word if normalized["case_sensitive"] else word.casefold()
+    key = _rule_key({"type": "simple", "pattern": word}, normalized["case_sensitive"])
     rules = normalized["session_rules"].get(session_key, [])
     remaining = [
         rule
         for rule in rules
-        if not (
-            rule["type"] == "simple"
-            and _rule_key(rule, normalized["case_sensitive"]) == key
-        )
+        if _rule_key(rule, normalized["case_sensitive"]) != key
     ]
     if len(remaining) == len(rules):
         raise ValueError("未找到该会话屏蔽词")
@@ -382,21 +379,13 @@ def update_rule(
     normalized = normalize_settings(settings)
     session_key, index = _find_rule(normalized, rule_id)
     rules = normalized["global_rules"] if session_key is None else normalized["session_rules"][session_key]
-    rules.pop(index)
-    if session_key is None:
-        updated = add_global_rule(normalized, pattern, rule_type, behavior)
-        rules = updated["global_rules"]
-    else:
-        if rule_type != "simple":
-            raise ValueError("群会话规则只支持简单屏蔽词")
-        updated = add_session_word(normalized, session_key, pattern, behavior)
-        rules = updated["session_rules"][session_key]
-    rule = rules.pop()
-    rule["id"] = rule_id
-    if behavior is None:
-        rule.pop("behavior")
-    rules.insert(index, rule)
-    return normalize_settings(updated)
+    if session_key is not None and rule_type != "simple":
+        raise ValueError("群会话规则只支持简单屏蔽词")
+    rule = {"id": rule_id, "type": rule_type, "pattern": pattern}
+    if behavior is not None:
+        rule["behavior"] = behavior
+    rules[index] = rule
+    return normalize_settings(normalized)
 
 
 def remove_rule_by_id(settings: dict, rule_id: str) -> dict:

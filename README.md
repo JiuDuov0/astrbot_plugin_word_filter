@@ -98,6 +98,13 @@ JSON 字符串中的反斜杠须转义，例如 `/全局正则 添加 --json " \
 - `add_session_blocked_word`：群主、群管理员或 AstrBot 管理员可向当前群添加会话屏蔽词；私聊不可用，未指定行为默认为静默。
 - `add_global_blocked_word`：添加全局简单屏蔽词；仅 AstrBot 管理员可执行。
 
+两个工具都接受 `word`、可选的 `behavior`、`mute_duration` 和 `reply` 参数。例如，要求“将广告设为本群屏蔽词，命中禁言 10 分钟”时，工具可传入 `word="广告"`、`behavior="mute"`、`mute_duration=600`。
+
+- `behavior` 支持 `silent`（静默，默认）、`reply`（回复）、`recall`（撤回）、`mute`（禁言）、`kick`（踢出）和 `recall_mute_kick`（撤回、禁言并踢出），也接受对应中文名称。
+- `mute_duration` 为 1–2,592,000 的整数，单位是秒，仅用于 `mute` 或 `recall_mute_kick`；省略时随全局禁言时长变化。
+- `reply` 是非空的规则专用提示，仅用于 `reply`；省略时使用已保存的全局提示，且该提示必须非空。
+- 参数无效时不会添加规则。添加全局词仍会合并重复的群会话词，并在工具结果中报告。
+
 ## 数据与限制
 
 规则文件位于 AstrBot 插件数据目录的 `astrbot_plugin_word_filter/rules.json`。首次运行时会创建默认设置文件。文件必须使用当前设置格式；包含不支持的字段时，插件会报错且不会覆盖该文件。

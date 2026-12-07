@@ -95,7 +95,7 @@
         <p><code>/全局屏蔽词 添加|删除 &lt;词语&gt;</code>、<code>/全局正则 添加|删除 &lt;表达式&gt;</code>、<code>/全局屏蔽词 列表</code>（仅 AstrBot 管理员）</p>
         <p class="hint">支持 AstrBot 唤醒前缀。正则首尾包含空白时，使用 JSON 字符串，例如 <code>/全局正则 添加 --json " foo "</code> 或 <code>/全局正则 删除 --json " foo "</code>；JSON 中的反斜杠需写成 <code>\\</code>。</p>
         <p>添加时可为单条规则指定行为：在规则内容末尾添加 <code>--行为 禁言 --秒 60</code>。添加后可在上方修改该规则的行为和独立提示。添加时未指定行为则默认为静默；未设置独立提示或禁言时长时使用下方全局设置。</p>
-        <p class="hint">支持 LLM 工具调用：群主、群管理员或 AstrBot 管理员可通过 <code>add_session_blocked_word</code> 添加当前群屏蔽词；仅 AstrBot 管理员可通过 <code>add_global_blocked_word</code> 添加全局屏蔽词。私聊中不能添加群会话词。</p>
+        <p class="hint">支持 LLM 工具调用：群主、群管理员或 AstrBot 管理员可通过 <code>add_session_blocked_word</code> 添加当前群屏蔽词；仅 AstrBot 管理员可通过 <code>add_global_blocked_word</code> 添加全局屏蔽词。工具可同时设置命中行为、禁言秒数和独立回复；未指定行为时默认为静默。私聊中不能添加群会话词。</p>
       </section>
 
       <section class="card">

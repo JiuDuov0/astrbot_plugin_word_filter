@@ -1,7 +1,9 @@
 import asyncio
 import importlib
+import inspect
 import io
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -143,6 +145,121 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.settings["session_rules"][self.session][0]["behavior"], {"mode": "silent"})
         self.assertIn("不是群聊", await self.plugin.llm_add_session_word(FakeEvent("owner", group=""), "word"))
         self.assertIn("权限不足", await self.plugin.llm_add_global_word(FakeEvent("owner"), "global"))
+
+    async def test_llm_tool_schema_describes_all_optional_action_parameters(self):
+        for tool in (self.plugin.llm_add_session_word, self.plugin.llm_add_global_word):
+            with self.subTest(tool=tool.__name__):
+                params = dict(re.findall(r"^\s+(\w+)\((\w+)\):", inspect.getdoc(tool), re.MULTILINE))
+                self.assertEqual(params, {"word": "string", "behavior": "string", "mute_duration": "number", "reply": "string"})
+                signature = inspect.signature(tool)
+                self.assertEqual(signature.parameters["behavior"].default, "silent")
+                self.assertIsNone(signature.parameters["mute_duration"].default)
+                self.assertIsNone(signature.parameters["reply"].default)
+
+    async def test_llm_tools_add_each_behavior_and_show_the_saved_action(self):
+        modes = [
+            ("silent", "静默", {}), ("reply", "回复", {"reply": "独立提示"}),
+            ("recall", "撤回", {}), ("mute", "禁言", {"mute_duration": 60}),
+            ("kick", "踢出", {}), ("recall_mute_kick", "撤回禁言踢出", {"mute_duration": 120}),
+        ]
+        for scope in ("global", "session"):
+            for mode, label, options in modes:
+                with self.subTest(scope=scope, mode=mode):
+                    self.plugin.settings = self.module.normalize_settings({"behavior": {"mode": "kick"}})
+                    self.plugin._matcher_cache.clear()
+                    tool = self.plugin.llm_add_global_word if scope == "global" else self.plugin.llm_add_session_word
+                    event = FakeEvent(admin=True) if scope == "global" else FakeEvent("owner")
+                    result = await tool(event, "blocked", behavior=mode, **options)
+                    rule = (self.plugin.settings["global_rules"][0] if scope == "global"
+                            else self.plugin.settings["session_rules"][self.session][0])
+                    self.assertEqual(rule["behavior"], {"mode": mode, **options})
+                    self.assertIn(f"行为：{label}", result)
+                    if "mute_duration" in options:
+                        self.assertIn(f"{options['mute_duration']} 秒", result)
+
+    async def test_llm_tools_honor_defaults_chinese_actions_and_global_fallbacks(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "behavior": {"mode": "kick", "reply": "全局提示", "mute_duration": 180},
+        })
+        result = await self.plugin.llm_add_session_word(FakeEvent("admin"), "default")
+        self.assertIn("行为：静默", result)
+        self.assertEqual(self.plugin.settings["session_rules"][self.session][-1]["behavior"], {"mode": "silent"})
+        result = await self.plugin.llm_add_session_word(FakeEvent("owner"), "mute", behavior="禁言")
+        self.assertIn("当前为 180 秒", result)
+        self.assertEqual(self.plugin.settings["session_rules"][self.session][-1]["behavior"], {"mode": "mute"})
+        result = await self.plugin.llm_add_global_word(FakeEvent(admin=True), "reply", behavior="回复")
+        self.assertIn("提示内容沿用全局设置", result)
+        self.assertEqual(self.plugin.settings["global_rules"][-1]["behavior"], {"mode": "reply"})
+        result = await self.plugin.llm_add_global_word(FakeEvent(admin=True), "combined", behavior="撤回禁言踢出", mute_duration=1)
+        self.assertIn("1 秒", result)
+        self.assertEqual(self.plugin.settings["global_rules"][-1]["behavior"], {"mode": "recall_mute_kick", "mute_duration": 1})
+
+    async def test_llm_requested_behavior_is_persisted_and_executed(self):
+        other = self.plugin._get_matcher("other")
+        with tempfile.TemporaryDirectory() as directory:
+            self.plugin.rules_path = Path(directory) / "rules.json"
+            self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
+            result = await self.plugin.llm_add_session_word(
+                FakeEvent("owner"), "blocked", behavior="mute", mute_duration=2592000,
+            )
+            self.assertIn("2592000 秒", result)
+            self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
+            self.assertIs(self.plugin._get_matcher("other"), other)
+            event = FakeEvent("member")
+            event.message_str = "blocked"
+            event.get_sender_id = lambda: "user"
+            event.bot = types.SimpleNamespace(call_action=AsyncMock(return_value={"status": "ok", "retcode": 0}))
+            self.assertEqual([item async for item in self.plugin.filter_blocked_words(event)], [])
+            event.stop_event.assert_called_once()
+            event.bot.call_action.assert_awaited_once_with(
+                "set_group_ban", group_id="group", user_id="user", duration=2592000,
+            )
+            result = await self.plugin.llm_add_global_word(
+                FakeEvent(admin=True), "blocked", behavior="reply", reply="专属回复",
+            )
+            self.assertIn("已合并 1 条", result)
+            self.assertNotIn(self.session, self.plugin.settings["session_rules"])
+            self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
+            event.plain_result = lambda value: value
+            self.assertEqual([item async for item in self.plugin.filter_blocked_words(event)], ["专属回复"])
+
+    async def test_llm_tools_reject_invalid_behavior_without_saving(self):
+        for scope in ("global", "session"):
+            tool = self.plugin.llm_add_global_word if scope == "global" else self.plugin.llm_add_session_word
+            event = FakeEvent(admin=True) if scope == "global" else FakeEvent("owner")
+            for options, message in [
+                ({"behavior": "invalid"}, "不支持的行为"),
+                ({"behavior": None}, "必须是字符串"),
+                ({"behavior": []}, "必须是字符串"),
+                ({"behavior": "mute", "mute_duration": 0}, "禁言时长"),
+                ({"behavior": "mute", "mute_duration": 2592001}, "禁言时长"),
+                ({"behavior": "mute", "mute_duration": True}, "禁言时长"),
+                ({"behavior": "mute", "mute_duration": 1.5}, "禁言时长"),
+                ({"behavior": "mute", "mute_duration": "60"}, "禁言时长"),
+                ({"behavior": "kick", "mute_duration": 60}, "只有禁言行为"),
+                ({"mute_duration": 60}, "只有禁言行为"),
+                ({"behavior": "kick", "reply": "文字"}, "只有回复行为"),
+                ({"behavior": "reply", "reply": ""}, "单条提示内容"),
+                ({"behavior": "reply"}, "请先设置全局提示"),
+            ]:
+                with self.subTest(scope=scope, options=options):
+                    before = self.plugin.settings
+                    result = await tool(event, "invalid", **options)
+                    self.assertIn(message, result)
+                    self.assertIs(self.plugin.settings, before)
+                    self.plugin._write_settings.assert_not_called()
+
+    async def test_llm_punishment_parameters_do_not_bypass_permissions(self):
+        self.assertIn("权限不足", await self.plugin.llm_add_session_word(
+            FakeEvent("member"), "blocked", behavior="kick", mute_duration=60,
+        ))
+        self.assertIn("不是群聊", await self.plugin.llm_add_session_word(
+            FakeEvent("owner", group=""), "blocked", behavior="mute", mute_duration=60,
+        ))
+        self.assertIn("权限不足", await self.plugin.llm_add_global_word(
+            FakeEvent("owner"), "blocked", behavior="mute", mute_duration=60,
+        ))
+        self.plugin._write_settings.assert_not_called()
 
     async def test_raw_sender_object_and_missing_role(self):
         event = FakeEvent()

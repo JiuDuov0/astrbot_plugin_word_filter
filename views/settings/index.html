@@ -42,7 +42,7 @@
           <input id="regex-timeout" type="number" min="1" max="1000" step="1" value="50" />
           <span class="hint">每条消息的所有正则规则共用此预算；默认 50 毫秒，可设置 1–1000 毫秒。超时规则会跳过。</span>
         </label>
-        <p class="hint">AC 自动机由此选项手动启用；关闭后简单词使用逐条匹配。正则规则始终独立匹配，不使用 AC 自动机。</p>
+        <p class="hint">AC 自动机由此选项手动启用；关闭后简单词使用逐条匹配。两种方式均按全局简单词、本群简单词的顺序选择第一条命中规则，再检查正则规则。</p>
       </section>
 
       <section class="card">
@@ -53,7 +53,7 @@
 
       <section class="card">
         <h2>群会话屏蔽词（只读）</h2>
-        <p class="hint">群内任何人都可以添加或删除本群的会话词。私聊不会启用屏蔽，也不能管理规则。</p>
+        <p class="hint">群主、群管理员或 AstrBot 管理员可以添加或删除本群的会话词。私聊不会启用屏蔽，也不能管理规则。</p>
         <div id="session-rules" class="rules"></div>
       </section>
 
@@ -61,8 +61,9 @@
         <h2>群聊管理指令</h2>
         <p><code>/屏蔽词 添加 &lt;词语&gt;</code>、<code>/屏蔽词 删除 &lt;词语&gt;</code>、<code>/屏蔽词 列表</code></p>
         <p><code>/全局屏蔽词 添加|删除 &lt;词语&gt;</code>、<code>/全局正则 添加|删除 &lt;表达式&gt;</code>、<code>/全局屏蔽词 列表</code>（仅 AstrBot 管理员）</p>
-        <p>添加时可为单条规则指定行为：在规则内容末尾添加 <code>--行为 禁言 --秒 60</code>。行为可选静默、回复、撤回、禁言、踢出或撤回禁言踢出；回复使用下方设置的提示内容，秒数只用于禁言行为。未指定时沿用下方的全局命中行为和禁言时长。群会话规则的单独行为仅 AstrBot 管理员可设置。</p>
-        <p class="hint">支持 LLM 工具调用：模型可通过 <code>add_session_blocked_word</code> 添加当前群屏蔽词，通过 <code>add_global_blocked_word</code> 添加全局屏蔽词；全局工具会验证 AstrBot 管理员权限。私聊中不能添加群会话词。</p>
+        <p class="hint">支持 AstrBot 唤醒前缀。正则首尾包含空白时，使用 JSON 字符串，例如 <code>/全局正则 添加 --json " foo "</code> 或 <code>/全局正则 删除 --json " foo "</code>；JSON 中的反斜杠需写成 <code>\\</code>。</p>
+        <p>添加时可为单条规则指定行为：在规则内容末尾添加 <code>--行为 禁言 --秒 60</code>。行为可选静默、回复、撤回、禁言、踢出或撤回禁言踢出；回复使用下方设置的提示内容，秒数只用于禁言行为。新规则未指定行为时默认为静默；禁言未指定秒数时使用全局禁言时长。已有的无独立行为规则仍使用全局命中行为。</p>
+        <p class="hint">支持 LLM 工具调用：群主、群管理员或 AstrBot 管理员可通过 <code>add_session_blocked_word</code> 添加当前群屏蔽词；仅 AstrBot 管理员可通过 <code>add_global_blocked_word</code> 添加全局屏蔽词。私聊中不能添加群会话词。</p>
       </section>
 
       <section class="card">

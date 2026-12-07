@@ -1,4 +1,6 @@
+import itertools
 import unittest
+from unittest.mock import Mock, patch
 
 from word_filter import (
     RuleMatcher,
@@ -82,6 +84,41 @@ class RuleMatcherTests(unittest.TestCase):
         self.assertIsNone(result.matched_rule)
         self.assertIn("(a+)+$", result.timed_out_patterns)
 
+    def test_budget_exhaustion_does_not_report_completed_regexes(self):
+        matcher = self.make_matcher([
+            {"type": "regex", "pattern": "first"},
+            {"type": "regex", "pattern": "second"},
+            {"type": "regex", "pattern": "third"},
+        ])
+        first = Mock()
+        first.search.return_value = None
+        matcher._regex_rules[0] = (matcher._regex_rules[0][0], first)
+        with patch("word_filter.monotonic", side_effect=[0, 0.001, 0.1]):
+            result = matcher.find_match("message")
+        first.search.assert_called_once()
+        self.assertEqual(result.timed_out_patterns, ("second", "third"))
+
+    def test_global_duplicates_validation_allows_legacy_load_and_cleanup(self):
+        settings = normalize_settings({"case_sensitive": True, "global_rules": [
+            {"type": "simple", "pattern": "abc"},
+            {"type": "simple", "pattern": "ABC"},
+        ]})
+        with self.assertRaisesRegex(ValueError, "全局规则.*重复"):
+            normalize_settings({**settings, "case_sensitive": False}, check_global_duplicates=True)
+        legacy = normalize_settings({**settings, "case_sensitive": False})
+        self.assertEqual(len(legacy["global_rules"]), 2)
+        repaired = remove_global_word(legacy, "abc")
+        self.assertEqual(normalize_settings(repaired, check_global_duplicates=True)["global_rules"], [])
+
+    def test_case_change_reports_conflicting_session(self):
+        settings = normalize_settings({
+            "case_sensitive": True,
+            "global_rules": [{"type": "simple", "pattern": "abc"}],
+            "session_rules": {"group": [{"type": "simple", "pattern": "ABC"}]},
+        })
+        with self.assertRaisesRegex(ValueError, "group.*ABC.*删除"):
+            normalize_settings({**settings, "case_sensitive": False})
+
     def test_regex_timeout_budget_is_configurable_and_bounded(self):
         settings = normalize_settings({"regex_timeout_ms": 125})
         self.assertEqual(settings["regex_timeout_ms"], 125)
@@ -134,6 +171,70 @@ class RuleMatcherTests(unittest.TestCase):
         ]
         matcher = self.make_matcher(rules)
         self.assertIsNotNone(matcher.find_match("ushers").matched_rule)
+
+    def test_automaton_preserves_rule_order_and_behavior(self):
+        cases = [
+            (["later", "earlier"], "earlier later"),
+            (["she", "he"], "she"),
+            (["hers", "he"], "hers"),
+            (["Straße", "ss"], "STRASSE"),
+        ]
+        for patterns, message in cases:
+            with self.subTest(patterns=patterns):
+                settings = normalize_settings({
+                    "global_rules": [
+                        {"type": "simple", "pattern": patterns[0],
+                         "behavior": {"mode": "kick"}},
+                        {"type": "simple", "pattern": patterns[1],
+                         "behavior": {"mode": "silent"}},
+                    ],
+                })
+                enabled = RuleMatcher(settings).find_match(message).matched_rule
+                settings["use_ac_automaton"] = False
+                disabled = RuleMatcher(settings).find_match(message).matched_rule
+                self.assertEqual(enabled, disabled)
+                self.assertEqual(enabled["pattern"], patterns[0])
+                self.assertEqual(enabled["behavior"]["mode"], "kick")
+
+    def test_global_simple_rules_precede_session_and_regex_rules(self):
+        settings = normalize_settings({
+            "global_rules": [
+                {"type": "regex", "pattern": "local.*"},
+                {"type": "simple", "pattern": "global"},
+            ],
+            "session_rules": {"group": [{"type": "simple", "pattern": "local"}]},
+        })
+        for enabled in (False, True):
+            settings["use_ac_automaton"] = enabled
+            matcher = RuleMatcher(settings, settings["session_rules"]["group"])
+            self.assertEqual(matcher.find_match("local global").matched_rule["pattern"], "global")
+
+    def test_automaton_and_sequential_matching_agree_for_overlaps(self):
+        patterns = ["a", "b", "aa", "ab", "ba", "bb"]
+        messages = ["".join(chars) for length in range(5)
+                    for chars in itertools.product("ab", repeat=length)]
+        for first, second in itertools.permutations(patterns, 2):
+            settings = normalize_settings({"global_rules": [
+                {"type": "simple", "pattern": first},
+                {"type": "simple", "pattern": second},
+            ]})
+            automaton = RuleMatcher(settings)
+            settings["use_ac_automaton"] = False
+            sequential = RuleMatcher(settings)
+            for message in messages:
+                self.assertEqual(
+                    automaton.find_match(message), sequential.find_match(message),
+                    (first, second, message),
+                )
+
+    def test_new_rules_default_to_silent_even_with_global_behavior(self):
+        settings = normalize_settings({"behavior": {"mode": "kick"}})
+        settings = add_global_rule(settings, "global")
+        settings = add_global_rule(settings, "regex.*", "regex")
+        settings = add_session_word(settings, "group", "local")
+        self.assertEqual(settings["global_rules"][0]["behavior"], {"mode": "silent"})
+        self.assertEqual(settings["global_rules"][1]["behavior"], {"mode": "silent"})
+        self.assertEqual(settings["session_rules"]["group"][0]["behavior"], {"mode": "silent"})
 
     def test_regex_is_not_added_to_automaton(self):
         rules = [{"type": "simple", "pattern": f"word{i}"} for i in range(7)]

@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import re
@@ -12,9 +13,9 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 from astrbot.api.util import get_astrbot_plugin_data_path
-from astrbot.api.web import error_response, file_response, json_response, request
+from astrbot.api.web import error_response, json_response, request, stream_response
 
-from word_filter import (
+from .word_filter import (
     RuleMatcher,
     add_global_rule,
     add_session_word,
@@ -72,6 +73,22 @@ def _parse_rule_command_options(value: str) -> tuple[str, dict | None]:
             behavior["mute_duration"] = int(duration_text)
         except ValueError as error:
             raise ValueError("禁言秒数必须是整数") from error
+    return pattern, behavior
+
+
+def _parse_regex_json(value: str, action: str) -> tuple[str, dict | None]:
+    try:
+        pattern, end = json.JSONDecoder().raw_decode(value[len("--json "):].lstrip())
+    except json.JSONDecodeError as error:
+        raise ValueError("--json 后必须是有效的 JSON 字符串") from error
+    if not isinstance(pattern, str):
+        raise ValueError("--json 后必须是有效的 JSON 字符串")
+    remainder = value[len("--json "):].lstrip()[end:].strip()
+    if not remainder:
+        return pattern, None
+    if action != "添加" or not remainder.startswith("--行为 "):
+        raise ValueError(f"命令参数格式错误。{COMMAND_USAGE}")
+    _, behavior = _parse_rule_command_options(f"pattern {remainder}")
     return pattern, behavior
 
 
@@ -157,8 +174,22 @@ class WordFilterPlugin(Star):
 
     def _save_settings(self, settings: dict) -> None:
         self._write_settings(settings)
+        old_settings = self.settings
+        matcher_keys = (
+            "global_rules",
+            "case_sensitive",
+            "use_ac_automaton",
+            "regex_timeout_ms",
+        )
+        if any(old_settings[key] != settings[key] for key in matcher_keys):
+            self._matcher_cache.clear()
+        else:
+            for session_key in list(self._matcher_cache):
+                if old_settings["session_rules"].get(session_key, []) != settings[
+                    "session_rules"
+                ].get(session_key, []):
+                    self._matcher_cache.pop(session_key)
         self.settings = settings
-        self._matcher_cache.clear()
         self._timed_out_patterns.clear()
 
     def _get_matcher(self, session_key: str) -> RuleMatcher:
@@ -177,7 +208,7 @@ class WordFilterPlugin(Star):
 
     @filter.llm_tool(name="add_session_blocked_word")
     async def llm_add_session_word(self, event: AstrMessageEvent, word: str) -> str:
-        """Add a simple blocked word to the current group only.
+        """Add a simple blocked word to the current group as a group or AstrBot administrator.
 
         Args:
             word(string): The exact word or phrase to block in the current group.
@@ -185,6 +216,8 @@ class WordFilterPlugin(Star):
         group_id = event.get_group_id()
         if not group_id:
             return "当前会话不是群聊，无法添加群会话屏蔽词。"
+        if not self._can_manage_session_rules(event):
+            return "权限不足：只有群主、群管理员或 AstrBot 管理员可以管理本群屏蔽词。"
 
         session_key = make_group_session_key(
             event.get_platform_name(),
@@ -298,6 +331,17 @@ class WordFilterPlugin(Star):
             else:
                 self._reported_action_failures.discard(failure_key)
 
+    @staticmethod
+    def _can_manage_session_rules(event: AstrMessageEvent) -> bool:
+        if event.is_admin():
+            return True
+        raw_message = getattr(event.message_obj, "raw_message", None)
+        if isinstance(raw_message, dict):
+            sender = raw_message.get("sender")
+        else:
+            sender = getattr(raw_message, "sender", None)
+        return isinstance(sender, dict) and sender.get("role") in {"owner", "admin"}
+
     async def _process_group_command(
         self, event: AstrMessageEvent, text: str, session_key: str
     ):
@@ -306,6 +350,8 @@ class WordFilterPlugin(Star):
             return None
 
         command = parts[0]
+        if not command.startswith("/") and getattr(event, "is_at_or_wake_command", False):
+            command = "/" + command
         if command == "/屏蔽词":
             if len(parts) < 2:
                 return f"用法：/屏蔽词 添加 <词语>、/屏蔽词 删除 <词语>、/屏蔽词 列表；添加可带 {COMMAND_USAGE}"
@@ -318,6 +364,8 @@ class WordFilterPlugin(Star):
                 return "本群会话屏蔽词：" + ("、".join(words) if words else "暂无")
             if action not in {"添加", "删除"}:
                 return f"用法：/屏蔽词 添加 <词语>、/屏蔽词 删除 <词语>、/屏蔽词 列表；添加可带 {COMMAND_USAGE}"
+            if not self._can_manage_session_rules(event):
+                return "权限不足：只有群主、群管理员或 AstrBot 管理员可以管理本群屏蔽词。"
             if len(parts) < 3 or not parts[2].strip():
                 return f"请提供要{action}的词语。"
             try:
@@ -326,8 +374,6 @@ class WordFilterPlugin(Star):
                     if action == "添加"
                     else (parts[2].strip(), None)
                 )
-                if rule_behavior is not None and not event.is_admin():
-                    return "只有 AstrBot 管理员可以为群会话规则设置单独行为。"
                 async with self._settings_lock:
                     settings = (
                         add_session_word(
@@ -367,11 +413,14 @@ class WordFilterPlugin(Star):
         if len(parts) < 3 or not parts[2].strip():
             return f"请提供要{action}的规则内容。"
         try:
-            pattern, rule_behavior = (
-                _parse_rule_command_options(parts[2])
-                if action == "添加"
-                else (parts[2].strip(), None)
-            )
+            if rule_type == "regex" and parts[2].startswith("--json "):
+                pattern, rule_behavior = _parse_regex_json(parts[2], action)
+            else:
+                pattern, rule_behavior = (
+                    _parse_rule_command_options(parts[2])
+                    if action == "添加"
+                    else (parts[2].strip(), None)
+                )
             async with self._settings_lock:
                 settings = (
                     add_global_rule(self.settings, pattern, rule_type, rule_behavior)
@@ -388,38 +437,28 @@ class WordFilterPlugin(Star):
         )
         return f"已{action}全局屏蔽规则。{behavior_info}"
 
+    @staticmethod
+    def _build_source_archive(plugin_root: Path) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for path in plugin_root.rglob("*"):
+                relative_path = path.relative_to(plugin_root)
+                if not path.is_file() or any(
+                    part in {".git", ".vs", "__pycache__"}
+                    for part in relative_path.parts
+                ):
+                    continue
+                archive.write(path, Path(PLUGIN_NAME) / relative_path)
+        return buffer.getvalue()
+
     async def download_source(self):
-        plugin_root = Path(__file__).resolve().parent
-        source_archive = self.rules_path.parent / f"{PLUGIN_NAME}-source.zip"
-        with tempfile.NamedTemporaryFile(
-            "wb",
-            dir=source_archive.parent,
-            prefix="source-",
-            suffix=".tmp",
-            delete=False,
-        ) as temporary_file:
-            temporary_path = Path(temporary_file.name)
-
-        try:
-            with zipfile.ZipFile(
-                temporary_path, "w", compression=zipfile.ZIP_DEFLATED
-            ) as archive:
-                for path in plugin_root.rglob("*"):
-                    relative_path = path.relative_to(plugin_root)
-                    if not path.is_file() or any(
-                        part in {".git", ".vs", "__pycache__"}
-                        for part in relative_path.parts
-                    ):
-                        continue
-                    archive.write(path, Path(PLUGIN_NAME) / relative_path)
-            os.replace(temporary_path, source_archive)
-        finally:
-            temporary_path.unlink(missing_ok=True)
-
-        return file_response(
-            source_archive,
-            filename=f"{PLUGIN_NAME}-source.zip",
+        archive = await asyncio.to_thread(
+            self._build_source_archive, Path(__file__).resolve().parent
+        )
+        return stream_response(
+            iter([archive]),
             content_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{PLUGIN_NAME}-source.zip"'},
         )
 
     async def save_rules(self):
@@ -443,7 +482,8 @@ class WordFilterPlugin(Star):
                         "behavior": payload.get(
                             "behavior", self.settings["behavior"]
                         ),
-                    }
+                    },
+                    check_global_duplicates=True,
                 )
                 self._save_settings(settings)
         except ValueError as error:
@@ -473,7 +513,7 @@ class WordFilterPlugin(Star):
         result = self._get_matcher(session_key).find_match(event.message_str or "")
         for pattern in result.timed_out_patterns:
             if pattern not in self._timed_out_patterns:
-                logger.warning(f"正则屏蔽词执行超时，已跳过：{pattern}")
+                logger.warning(f"正则屏蔽词超时或匹配预算耗尽，已跳过：{pattern}")
                 self._timed_out_patterns.add(pattern)
 
         if result.matched_rule is not None:

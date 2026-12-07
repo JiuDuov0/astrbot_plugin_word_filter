@@ -36,7 +36,7 @@ def _rule_key(rule: dict, case_sensitive: bool) -> str:
     return pattern.casefold()
 
 
-def normalize_settings(payload: object) -> dict:
+def normalize_settings(payload: object, *, check_global_duplicates: bool = False) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("设置内容必须是 JSON 对象")
 
@@ -61,7 +61,15 @@ def normalize_settings(payload: object) -> dict:
     normalized_global = _normalize_rule_list(
         global_rules, case_sensitive, allow_regex=True
     )
-    global_keys = {_rule_key(rule, case_sensitive) for rule in normalized_global}
+    global_keys = set()
+    for rule in normalized_global:
+        key = _rule_key(rule, case_sensitive)
+        if check_global_duplicates and key in global_keys:
+            raise ValueError(
+                f"全局规则 {rule['pattern']!r} 与其他全局规则重复；"
+                "请先使用群聊命令删除冲突规则后再保存设置"
+            )
+        global_keys.add(key)
     global_ids = {rule["id"] for rule in normalized_global}
 
     session_rules = payload.get("session_rules", {})
@@ -79,7 +87,10 @@ def normalize_settings(payload: object) -> dict:
         for rule in normalized_rules:
             key = _rule_key(rule, case_sensitive)
             if key in global_keys or key in session_keys:
-                raise ValueError("会话屏蔽词与全局屏蔽词或本会话屏蔽词重复")
+                raise ValueError(
+                    f"会话 {session_key} 的屏蔽词 {rule['pattern']!r} 与全局或本会话规则重复；"
+                    "请先在对应群聊删除冲突规则后再保存设置"
+                )
             session_keys.add(key)
             global_ids.add(rule["id"])
         if normalized_rules:
@@ -222,8 +233,7 @@ def add_global_rule(
 ) -> dict:
     normalized = normalize_settings(settings)
     rule = {"type": rule_type, "pattern": pattern}
-    if behavior is not None:
-        rule["behavior"] = behavior
+    rule["behavior"] = behavior if behavior is not None else {"mode": "silent"}
     candidate = _normalize_rule_list(
         [rule],
         normalized["case_sensitive"],
@@ -280,8 +290,7 @@ def add_session_word(
     if not isinstance(session_key, str) or not session_key or len(session_key) > 512:
         raise ValueError("仅支持有效的群聊会话")
     rule = {"type": "simple", "pattern": word}
-    if behavior is not None:
-        rule["behavior"] = behavior
+    rule["behavior"] = behavior if behavior is not None else {"mode": "silent"}
     candidate = _normalize_rule_list(
         [rule],
         normalized["case_sensitive"],
@@ -367,12 +376,12 @@ class RuleMatcher:
 
         deadline = monotonic() + self.regex_timeout_seconds
         timed_out_patterns = []
-        for rule, compiled in self._regex_rules:
+        for index, (rule, compiled) in enumerate(self._regex_rules):
             remaining = deadline - monotonic()
             if remaining <= 0:
                 timed_out_patterns.extend(
                     candidate["pattern"]
-                    for candidate, _ in self._regex_rules
+                    for candidate, _ in self._regex_rules[index:]
                     if candidate["pattern"] not in timed_out_patterns
                 )
                 break
@@ -387,12 +396,12 @@ class RuleMatcher:
     @staticmethod
     def _build_automaton(
         patterns: list[tuple[str, dict]],
-    ) -> tuple[list[dict], list[int], list[list[dict]]]:
+    ) -> tuple[list[dict], list[int], list[int | None]]:
         transitions = [{}]
         failures = [0]
-        outputs = [[]]
+        outputs = [None]
 
-        for pattern, rule in patterns:
+        for index, (pattern, _) in enumerate(patterns):
             state = 0
             for character in pattern:
                 next_state = transitions[state].get(character)
@@ -401,9 +410,10 @@ class RuleMatcher:
                     transitions[state][character] = next_state
                     transitions.append({})
                     failures.append(0)
-                    outputs.append([])
+                    outputs.append(None)
                 state = next_state
-            outputs[state].append(rule)
+            if outputs[state] is None or index < outputs[state]:
+                outputs[state] = index
 
         queue = deque(transitions[0].values())
         while queue:
@@ -414,17 +424,25 @@ class RuleMatcher:
                 while failure_state and character not in transitions[failure_state]:
                     failure_state = failures[failure_state]
                 failures[next_state] = transitions[failure_state].get(character, 0)
-                outputs[next_state].extend(outputs[failures[next_state]])
+                inherited = outputs[failures[next_state]]
+                if inherited is not None and (
+                    outputs[next_state] is None or inherited < outputs[next_state]
+                ):
+                    outputs[next_state] = inherited
 
         return transitions, failures, outputs
 
     def _find_in_automaton(self, message: str) -> dict | None:
         transitions, failures, outputs = self._automaton
         state = 0
+        best_index = None
         for character in message:
             while state and character not in transitions[state]:
                 state = failures[state]
             state = transitions[state].get(character, 0)
-            if outputs[state]:
-                return outputs[state][0]
-        return None
+            index = outputs[state]
+            if index is not None and (best_index is None or index < best_index):
+                best_index = index
+                if best_index == 0:
+                    break
+        return self._simple_rules[best_index] if best_index is not None else None

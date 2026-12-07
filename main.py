@@ -24,8 +24,10 @@ from .word_filter import (
     make_group_session_key,
     normalize_settings,
     remove_global_rule,
+    remove_rule_by_id,
     remove_session_word,
     set_rule_behavior,
+    update_rule,
 )
 
 PLUGIN_NAME = "astrbot_plugin_word_filter"
@@ -149,6 +151,18 @@ class WordFilterPlugin(Star):
             self.add_rule,
             ["POST"],
             "Add a word filter rule",
+        )
+        context.register_web_api(
+            f"/{PLUGIN_NAME}/rules/update",
+            self.update_rule,
+            ["POST"],
+            "Update a word filter rule",
+        )
+        context.register_web_api(
+            f"/{PLUGIN_NAME}/rules/delete",
+            self.delete_rule,
+            ["POST"],
+            "Delete a word filter rule",
         )
         context.register_web_api(
             f"/{PLUGIN_NAME}/source",
@@ -508,6 +522,7 @@ class WordFilterPlugin(Star):
             scope = payload.get("scope")
             rule_type = payload.get("type")
             pattern = payload.get("pattern")
+            behavior = payload.get("behavior", {"mode": "silent"})
             if scope == "session":
                 if rule_type != "simple":
                     raise ValueError("群会话规则只支持简单屏蔽词")
@@ -520,15 +535,50 @@ class WordFilterPlugin(Star):
 
             async with self._settings_lock:
                 if scope == "global":
-                    settings = add_global_rule(self.settings, pattern, rule_type)
+                    settings = add_global_rule(self.settings, pattern, rule_type, behavior)
+                    added_rule = settings["global_rules"][-1]
                     merge_info = _format_merged_session_rules(self.settings, settings)
                 else:
-                    settings = add_session_word(self.settings, session_key, pattern)
+                    settings = add_session_word(self.settings, session_key, pattern, behavior)
+                    added_rule = settings["session_rules"][session_key][-1]
                     merge_info = ""
+                if behavior is None:
+                    settings = set_rule_behavior(settings, added_rule["id"], None)
+                self._save_settings(settings)
+        except ValueError as error:
+            return error_response(str(error), status_code=400)
+        return json_response({
+            "saved": True, "settings": settings,
+            "rule_id": added_rule["id"], "merge_info": merge_info,
+        })
+
+    async def update_rule(self):
+        payload = await request.json(default=None)
+        if not isinstance(payload, dict) or "behavior" not in payload:
+            return error_response("请提供规则 ID、类型、内容和行为配置", status_code=400)
+        try:
+            async with self._settings_lock:
+                settings = update_rule(
+                    self.settings, payload.get("id"), payload.get("pattern"),
+                    payload.get("type"), payload["behavior"],
+                )
+                merge_info = _format_merged_session_rules(self.settings, settings)
                 self._save_settings(settings)
         except ValueError as error:
             return error_response(str(error), status_code=400)
         return json_response({"saved": True, "settings": settings, "merge_info": merge_info})
+
+    async def delete_rule(self):
+        payload = await request.json(default=None)
+        if not isinstance(payload, dict):
+            return error_response("请提供规则 ID", status_code=400)
+        try:
+            async with self._settings_lock:
+                settings = remove_rule_by_id(self.settings, payload.get("id"))
+                self._save_settings(settings)
+        except ValueError as error:
+            return error_response(str(error), status_code=400)
+        return json_response({"saved": True, "settings": settings})
 
     async def save_rules(self):
         payload = await request.json(default=None)

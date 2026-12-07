@@ -10,8 +10,11 @@
       main { max-width: 860px; margin: 0 auto; }
       h1 { margin-top: 0; }
       .card { padding: 18px; margin: 16px 0; border: 1px solid var(--color-border, #8886); border-radius: 12px; background: var(--color-surface, transparent); }
-      .rules { display: grid; gap: 10px; }
-      .rule { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--color-border, #8886); border-radius: 8px; }
+      .rules { display: grid; gap: 10px; padding: 0; list-style: none; }
+      .rule { padding: 12px; border: 1px solid var(--color-border, #8886); border-radius: 8px; }
+      .rule-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start; }
+      .rule-info { display: grid; gap: 5px; min-width: 0; }
+      .rule-editor { display: grid; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--color-border, #8886); }
       .rule-pattern { white-space: pre-wrap; overflow-wrap: anywhere; }
       .rule .field { margin: 0; }
       input, select, textarea, button { font: inherit; color: inherit; }
@@ -23,6 +26,7 @@
       .toolbar, .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
       .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0 12px; }
       .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 12px 0; }
+      .pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; }
       .actions { justify-content: flex-end; margin-top: 16px; }
       .field { display: grid; gap: 7px; margin: 12px 0; }
       [hidden] { display: none !important; }
@@ -30,7 +34,7 @@
       .error, #status.error { color: #dc2626; }
       .success, #status.success { color: #16a34a; }
       .legal { font-size: 0.85rem; }
-      @media (max-width: 620px) { body { padding: 14px; } }
+      @media (max-width: 620px) { body { padding: 14px; } .rule-summary { grid-template-columns: 1fr; } }
     </style>
   </head>
   <body>
@@ -52,16 +56,18 @@
 
       <section class="card">
         <h2>全局屏蔽规则</h2>
-        <p class="hint">添加全局规则时，重复的群会话词及其行为会被移除；删除全局规则不会恢复会话词。</p>
+        <p class="hint">添加或修改全局规则时，重复的群会话词及其行为会被移除；删除全局规则不会恢复会话词。</p>
         <form id="global-add-form">
           <div class="form-grid">
             <label class="field"><span>规则类型</span><select id="global-add-type"><option value="simple">简单词</option><option value="regex">正则表达式</option></select></label>
             <label class="field"><span>屏蔽内容</span><input id="global-add-pattern" maxlength="1000" required placeholder="输入屏蔽词或正则表达式" /></label>
           </div>
+          <div id="global-add-behavior"></div>
           <div class="form-actions"><button class="primary" id="global-add" type="submit" disabled>添加全局规则</button><span id="global-add-status" class="hint" role="status" aria-live="polite"></span></div>
         </form>
-        <p class="hint">新规则默认为静默，添加后可在下方设置独立行为。删除规则请使用群聊管理指令。</p>
-        <div id="global-rules" class="rules"></div>
+        <p class="hint">规则操作立即保存，不会保存下方尚未提交的全局设置。</p>
+        <ul id="global-rules" class="rules" aria-label="全局规则列表"></ul>
+        <div class="pagination"><button id="global-prev" type="button">上一页</button><span id="global-page" class="hint" aria-live="polite"></span><button id="global-next" type="button">下一页</button><span id="global-list-status" class="hint" role="status" aria-live="polite"></span></div>
       </section>
 
       <section class="card">
@@ -75,10 +81,12 @@
             <label class="field"><span>群号</span><input id="session-group" required placeholder="目标群号" /></label>
             <label class="field"><span>屏蔽词</span><input id="session-add-pattern" maxlength="1000" required placeholder="输入简单屏蔽词" /></label>
           </div>
+          <div id="session-add-behavior"></div>
           <div class="form-actions"><button class="primary" id="session-add" type="submit" disabled>添加群会话屏蔽词</button><span id="session-add-status" class="hint" role="status" aria-live="polite"></span></div>
         </form>
-        <p class="hint">新规则默认为静默，添加后可在下方设置独立行为。删除规则请使用群聊管理指令。私聊不会启用屏蔽。</p>
-        <div id="session-rules" class="rules"></div>
+        <p class="hint">群会话规则仅对指定群生效，私聊不会启用屏蔽。</p>
+        <ul id="session-rules" class="rules" aria-label="群会话规则列表"></ul>
+        <div class="pagination"><button id="session-prev" type="button">上一页</button><span id="session-page" class="hint" aria-live="polite"></span><button id="session-next" type="button">下一页</button><span id="session-list-status" class="hint" role="status" aria-live="polite"></span></div>
       </section>
 
       <section class="card">

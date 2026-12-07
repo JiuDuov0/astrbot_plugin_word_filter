@@ -222,8 +222,7 @@ def add_global_rule(
 ) -> dict:
     normalized = normalize_settings(settings)
     rule = {"type": rule_type, "pattern": pattern}
-    if behavior is not None:
-        rule["behavior"] = behavior
+    rule["behavior"] = behavior if behavior is not None else {"mode": "silent"}
     candidate = _normalize_rule_list(
         [rule],
         normalized["case_sensitive"],
@@ -280,8 +279,7 @@ def add_session_word(
     if not isinstance(session_key, str) or not session_key or len(session_key) > 512:
         raise ValueError("仅支持有效的群聊会话")
     rule = {"type": "simple", "pattern": word}
-    if behavior is not None:
-        rule["behavior"] = behavior
+    rule["behavior"] = behavior if behavior is not None else {"mode": "silent"}
     candidate = _normalize_rule_list(
         [rule],
         normalized["case_sensitive"],
@@ -387,12 +385,12 @@ class RuleMatcher:
     @staticmethod
     def _build_automaton(
         patterns: list[tuple[str, dict]],
-    ) -> tuple[list[dict], list[int], list[list[dict]]]:
+    ) -> tuple[list[dict], list[int], list[int | None]]:
         transitions = [{}]
         failures = [0]
-        outputs = [[]]
+        outputs = [None]
 
-        for pattern, rule in patterns:
+        for index, (pattern, _) in enumerate(patterns):
             state = 0
             for character in pattern:
                 next_state = transitions[state].get(character)
@@ -401,9 +399,10 @@ class RuleMatcher:
                     transitions[state][character] = next_state
                     transitions.append({})
                     failures.append(0)
-                    outputs.append([])
+                    outputs.append(None)
                 state = next_state
-            outputs[state].append(rule)
+            if outputs[state] is None or index < outputs[state]:
+                outputs[state] = index
 
         queue = deque(transitions[0].values())
         while queue:
@@ -414,17 +413,25 @@ class RuleMatcher:
                 while failure_state and character not in transitions[failure_state]:
                     failure_state = failures[failure_state]
                 failures[next_state] = transitions[failure_state].get(character, 0)
-                outputs[next_state].extend(outputs[failures[next_state]])
+                inherited = outputs[failures[next_state]]
+                if inherited is not None and (
+                    outputs[next_state] is None or inherited < outputs[next_state]
+                ):
+                    outputs[next_state] = inherited
 
         return transitions, failures, outputs
 
     def _find_in_automaton(self, message: str) -> dict | None:
         transitions, failures, outputs = self._automaton
         state = 0
+        best_index = None
         for character in message:
             while state and character not in transitions[state]:
                 state = failures[state]
             state = transitions[state].get(character, 0)
-            if outputs[state]:
-                return outputs[state][0]
-        return None
+            index = outputs[state]
+            if index is not None and (best_index is None or index < best_index):
+                best_index = index
+                if best_index == 0:
+                    break
+        return self._simple_rules[best_index] if best_index is not None else None

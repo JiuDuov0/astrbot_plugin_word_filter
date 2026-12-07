@@ -14,7 +14,7 @@ from astrbot.api.star import Context, Star
 from astrbot.api.util import get_astrbot_plugin_data_path
 from astrbot.api.web import error_response, file_response, json_response, request
 
-from word_filter import (
+from .word_filter import (
     RuleMatcher,
     add_global_rule,
     add_session_word,
@@ -157,8 +157,22 @@ class WordFilterPlugin(Star):
 
     def _save_settings(self, settings: dict) -> None:
         self._write_settings(settings)
+        old_settings = self.settings
+        matcher_keys = (
+            "global_rules",
+            "case_sensitive",
+            "use_ac_automaton",
+            "regex_timeout_ms",
+        )
+        if any(old_settings[key] != settings[key] for key in matcher_keys):
+            self._matcher_cache.clear()
+        else:
+            for session_key in list(self._matcher_cache):
+                if old_settings["session_rules"].get(session_key, []) != settings[
+                    "session_rules"
+                ].get(session_key, []):
+                    self._matcher_cache.pop(session_key)
         self.settings = settings
-        self._matcher_cache.clear()
         self._timed_out_patterns.clear()
 
     def _get_matcher(self, session_key: str) -> RuleMatcher:
@@ -177,7 +191,7 @@ class WordFilterPlugin(Star):
 
     @filter.llm_tool(name="add_session_blocked_word")
     async def llm_add_session_word(self, event: AstrMessageEvent, word: str) -> str:
-        """Add a simple blocked word to the current group only.
+        """Add a simple blocked word to the current group as a group or AstrBot administrator.
 
         Args:
             word(string): The exact word or phrase to block in the current group.
@@ -185,6 +199,8 @@ class WordFilterPlugin(Star):
         group_id = event.get_group_id()
         if not group_id:
             return "当前会话不是群聊，无法添加群会话屏蔽词。"
+        if not self._can_manage_session_rules(event):
+            return "权限不足：只有群主、群管理员或 AstrBot 管理员可以管理本群屏蔽词。"
 
         session_key = make_group_session_key(
             event.get_platform_name(),
@@ -298,6 +314,17 @@ class WordFilterPlugin(Star):
             else:
                 self._reported_action_failures.discard(failure_key)
 
+    @staticmethod
+    def _can_manage_session_rules(event: AstrMessageEvent) -> bool:
+        if event.is_admin():
+            return True
+        raw_message = getattr(event.message_obj, "raw_message", None)
+        if isinstance(raw_message, dict):
+            sender = raw_message.get("sender")
+        else:
+            sender = getattr(raw_message, "sender", None)
+        return isinstance(sender, dict) and sender.get("role") in {"owner", "admin"}
+
     async def _process_group_command(
         self, event: AstrMessageEvent, text: str, session_key: str
     ):
@@ -318,6 +345,8 @@ class WordFilterPlugin(Star):
                 return "本群会话屏蔽词：" + ("、".join(words) if words else "暂无")
             if action not in {"添加", "删除"}:
                 return f"用法：/屏蔽词 添加 <词语>、/屏蔽词 删除 <词语>、/屏蔽词 列表；添加可带 {COMMAND_USAGE}"
+            if not self._can_manage_session_rules(event):
+                return "权限不足：只有群主、群管理员或 AstrBot 管理员可以管理本群屏蔽词。"
             if len(parts) < 3 or not parts[2].strip():
                 return f"请提供要{action}的词语。"
             try:
@@ -326,8 +355,6 @@ class WordFilterPlugin(Star):
                     if action == "添加"
                     else (parts[2].strip(), None)
                 )
-                if rule_behavior is not None and not event.is_admin():
-                    return "只有 AstrBot 管理员可以为群会话规则设置单独行为。"
                 async with self._settings_lock:
                     settings = (
                         add_session_word(

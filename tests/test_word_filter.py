@@ -1,3 +1,4 @@
+import itertools
 import unittest
 
 from word_filter import (
@@ -134,6 +135,70 @@ class RuleMatcherTests(unittest.TestCase):
         ]
         matcher = self.make_matcher(rules)
         self.assertIsNotNone(matcher.find_match("ushers").matched_rule)
+
+    def test_automaton_preserves_rule_order_and_behavior(self):
+        cases = [
+            (["later", "earlier"], "earlier later"),
+            (["she", "he"], "she"),
+            (["hers", "he"], "hers"),
+            (["Straße", "ss"], "STRASSE"),
+        ]
+        for patterns, message in cases:
+            with self.subTest(patterns=patterns):
+                settings = normalize_settings({
+                    "global_rules": [
+                        {"type": "simple", "pattern": patterns[0],
+                         "behavior": {"mode": "kick"}},
+                        {"type": "simple", "pattern": patterns[1],
+                         "behavior": {"mode": "silent"}},
+                    ],
+                })
+                enabled = RuleMatcher(settings).find_match(message).matched_rule
+                settings["use_ac_automaton"] = False
+                disabled = RuleMatcher(settings).find_match(message).matched_rule
+                self.assertEqual(enabled, disabled)
+                self.assertEqual(enabled["pattern"], patterns[0])
+                self.assertEqual(enabled["behavior"]["mode"], "kick")
+
+    def test_global_simple_rules_precede_session_and_regex_rules(self):
+        settings = normalize_settings({
+            "global_rules": [
+                {"type": "regex", "pattern": "local.*"},
+                {"type": "simple", "pattern": "global"},
+            ],
+            "session_rules": {"group": [{"type": "simple", "pattern": "local"}]},
+        })
+        for enabled in (False, True):
+            settings["use_ac_automaton"] = enabled
+            matcher = RuleMatcher(settings, settings["session_rules"]["group"])
+            self.assertEqual(matcher.find_match("local global").matched_rule["pattern"], "global")
+
+    def test_automaton_and_sequential_matching_agree_for_overlaps(self):
+        patterns = ["a", "b", "aa", "ab", "ba", "bb"]
+        messages = ["".join(chars) for length in range(5)
+                    for chars in itertools.product("ab", repeat=length)]
+        for first, second in itertools.permutations(patterns, 2):
+            settings = normalize_settings({"global_rules": [
+                {"type": "simple", "pattern": first},
+                {"type": "simple", "pattern": second},
+            ]})
+            automaton = RuleMatcher(settings)
+            settings["use_ac_automaton"] = False
+            sequential = RuleMatcher(settings)
+            for message in messages:
+                self.assertEqual(
+                    automaton.find_match(message), sequential.find_match(message),
+                    (first, second, message),
+                )
+
+    def test_new_rules_default_to_silent_even_with_global_behavior(self):
+        settings = normalize_settings({"behavior": {"mode": "kick"}})
+        settings = add_global_rule(settings, "global")
+        settings = add_global_rule(settings, "regex.*", "regex")
+        settings = add_session_word(settings, "group", "local")
+        self.assertEqual(settings["global_rules"][0]["behavior"], {"mode": "silent"})
+        self.assertEqual(settings["global_rules"][1]["behavior"], {"mode": "silent"})
+        self.assertEqual(settings["session_rules"]["group"][0]["behavior"], {"mode": "silent"})
 
     def test_regex_is_not_added_to_automaton(self):
         rules = [{"type": "simple", "pattern": f"word{i}"} for i in range(7)]

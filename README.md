@@ -157,5 +157,6 @@ $env:PYTHONPATH = "."
 python -m unittest discover -s tests -p "test_*.py"
 node --test tests/test_settings_ui.js
 ```
+## 许可证
 
-部署前请在测试群验证消息拦截、机器人平台权限、成员事件投递及重启后的清理任务恢复。
+本项目根据 [GNU Affero General Public License v3.0 或更高版本](LICENSE) 发布。

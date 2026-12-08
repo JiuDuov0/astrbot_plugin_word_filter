@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import re
@@ -22,7 +23,7 @@ from astrbot.api.util import get_astrbot_plugin_data_path
 from astrbot.api.web import error_response, json_response, request, stream_response
 
 from copy import deepcopy
-from .scoped_settings import FIELDS, NESTED, scope_key, effective, merge, import_legacy
+from .scoped_settings import FIELDS, NESTED, scope_key, effective, merge, import_legacy, rule_key
 from .mute_history import MuteHistory
 from .settings_store import SettingsStore
 from .word_filter import (
@@ -106,7 +107,7 @@ def _format_llm_rule_behavior(behavior: dict, settings: dict) -> str:
 
 def _find_llm_rule(
     rules: list[dict], pattern: str, rule_type: str, case_sensitive: bool,
-    normalize_enabled: bool = True, strip_spaces: bool = False,
+    normalize_enabled: bool = True, strip_spaces: bool = False, strip_symbols: bool = False,
 ) -> dict:
     if not isinstance(pattern, str):
         raise ValueError("原规则内容必须是字符串")
@@ -114,7 +115,7 @@ def _find_llm_rule(
     if rule_type == "simple":
         normalized_pattern = pattern.strip()
         if normalize_enabled:
-            normalized_pattern = normalize_text(normalized_pattern, strip_spaces)
+            normalized_pattern = normalize_text(normalized_pattern, strip_spaces, strip_symbols)
         normalized_pattern = normalized_pattern.strip()
     key = (
         normalized_pattern
@@ -126,7 +127,7 @@ def _find_llm_rule(
         if rule_type == "simple":
             rule_key = rule_key.strip()
             if normalize_enabled:
-                rule_key = normalize_text(rule_key, strip_spaces).strip()
+                rule_key = normalize_text(rule_key, strip_spaces, strip_symbols).strip()
         if rule_type == "simple" and not case_sensitive:
             rule_key = rule_key.casefold()
         if rule["type"] == rule_type and rule_key == key:
@@ -217,6 +218,7 @@ class WordFilterPlugin(Star):
         self._matcher_cache_hits = 0
         self._matcher_cache_rebuilds = 0
         self._matcher_cache_evictions = 0
+        context.register_web_api(f"/{PLUGIN_NAME}/robots", self.discover_robots, ["GET"], "List configured robots")
         context.register_web_api(f"/{PLUGIN_NAME}/scoped", self.scoped_config, ["POST"], "Read or save scoped settings")
         context.register_web_api(
             f"/{PLUGIN_NAME}/rules",
@@ -293,6 +295,50 @@ class WordFilterPlugin(Star):
         return self._effective(make_group_session_key(
             self._event_platform_name(event), str(event.message_obj.self_id), str(event.get_group_id())))
 
+    async def discover_robots(self):
+        if not hasattr(self, '_discovery_lock'):
+            self._discovery_lock = asyncio.Lock()
+        async with self._discovery_lock:
+            cached = getattr(self, '_discovery_cache', None)
+            if cached and monotonic() - cached[0] < 15:
+                return json_response({'robots': cached[1]})
+            manager = getattr(getattr(self, 'context', None), 'platform_manager', None)
+            rows = []
+            for instance in getattr(manager, 'get_insts', lambda: [])() or []:
+                config = getattr(instance, 'config', {})
+                if not isinstance(config, dict):
+                    continue
+                platform = config.get('type', '')
+                name = str(config.get('id', '未命名'))
+                row = {'name': name, 'platform': platform, 'bot_id': '', 'status': '账号未获取'}
+                client = getattr(instance, 'get_client', lambda: None)()
+                if platform == ONEBOT_PLATFORM_NAME and client is not None:
+                    routing = getattr(client, '_wsr_api_clients', None)
+                    ids = list(routing) if isinstance(routing, dict) and routing else [None]
+                    for account in ids:
+                        item = dict(row)
+                        try:
+                            params = {'self_id': account} if account is not None else {}
+                            info = await asyncio.wait_for(client.call_action('get_login_info', **params), 3)
+                            if isinstance(info, dict) and 'data' in info:
+                                if info.get('retcode', 0) != 0 or info.get('status', 'ok') not in {'ok', 'success'}:
+                                    raise ValueError('login query failed')
+                                info = info['data']
+                            if not isinstance(info, dict) or not info.get('user_id'):
+                                raise ValueError('missing user_id')
+                            item.update(bot_id=str(info['user_id']), status='已获取')
+                        except Exception:
+                            known = getattr(self, '_observed_bot_accounts', {}).get(id(client), set())
+                            if account is not None and str(account) in known:
+                                item.update(bot_id=str(account), status='消息已确认；连接状态未确认')
+                            elif account is None and len(known) == 1:
+                                item.update(bot_id=next(iter(known)), status='消息已确认；连接状态未确认')
+                        rows.append(item)
+                else:
+                    rows.append(row)
+            self._discovery_cache = (monotonic(), rows)
+            return json_response({'robots': rows})
+
     async def scoped_config(self):
         payload = await request.json(default=None)
         try:
@@ -308,6 +354,9 @@ class WordFilterPlugin(Star):
                 key = scope_key(payload.get('platform'), payload.get('bot_id'),
                                 payload.get('group_id') if scope == 'group' else None)
             async with self._settings_lock:
+                revision = hashlib.sha256(json.dumps(self.settings, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                if payload.get('action', 'get') != 'get' and payload.get('revision', revision) != revision:
+                    raise ValueError('配置已被其他操作修改，请重新加载后再保存')
                 if payload.get('action', 'get') != 'get':
                     patch = payload.get('patch')
                     if not isinstance(patch, dict) or set(patch) - FIELDS:
@@ -353,14 +402,40 @@ class WordFilterPlugin(Star):
                     if scope == 'group':
                         for sub in own.get(field, {}):
                             field_sources[field][sub] = '当前群'
-                return json_response({'settings': resolved, 'overrides': own, 'sources': sources, 'field_sources': field_sources})
+                layers = [('全局', self.settings)]
+                if scope != 'global':
+                    layers.append(('机器人', self.settings['bot_settings'].get(botkey, {})))
+                if scope == 'group':
+                    layers.append(('当前群', own))
+                rule_sources, tier_sources = {}, {}
+                for label, layer in layers:
+                    for item in layer.get('global_rules', []):
+                        rule_sources[rule_key(item, resolved)] = label
+                    for item in layer.get('mute_policy', {}).get('tiers', []):
+                        tier_sources[item['count']] = label
+                return json_response({'revision': hashlib.sha256(json.dumps(self.settings, sort_keys=True, ensure_ascii=False).encode()).hexdigest(), 'settings': resolved, 'overrides': own, 'sources': sources,
+                    'field_sources': field_sources,
+                    'rule_sources': [rule_sources.get(rule_key(item, resolved), '当前群') for item in resolved['global_rules']],
+                    'tier_sources': [tier_sources.get(item['count'], '当前群') for item in resolved['mute_policy']['tiers']]})
         except ValueError as error:
             return error_response(str(error), status_code=400)
 
     def _group_rule_edit(self, session, operation, *args):
-        # Copy inherited rules on first mutation. Never mutate the parent list.
         resolved = self._effective(session)
-        temporary = normalize_settings(resolved)
+        local = deepcopy(self.settings.get('group_settings', {}).get(session, {}).get('global_rules', []))
+        legacy = self.settings.get('session_rules', {}).get(session, [])
+        local += deepcopy(legacy)
+        if operation is update_rule:
+            identifier, pattern, kind, behavior = args
+            inherited = next((r for r in resolved['global_rules'] if r['id'] == identifier), None)
+            own = next((r for r in local if r['id'] == identifier), None)
+            if own is None:
+                if inherited is None:
+                    raise ValueError('未找到该规则')
+                if rule_key(inherited, resolved) != rule_key({'type': kind, 'pattern': pattern}, resolved):
+                    raise ValueError('不能通过改名排除上级规则；请新增规则，原上级规则仍会生效')
+                local.append(deepcopy(inherited))
+        temporary = normalize_settings({**resolved, 'global_rules': local})
         updated = operation(temporary, *args)
         candidate = deepcopy(self.settings)
         candidate['group_settings'].setdefault(session, {})['global_rules'] = updated['global_rules']
@@ -568,8 +643,8 @@ class WordFilterPlugin(Star):
     def _prepare_publication(self, settings, sessions):
         old = self.settings
         matcher_keys = ('global_rules', 'case_sensitive', 'use_ac_automaton',
-                        'regex_timeout_ms', 'normalize_enabled', 'strip_spaces')
-        split_keys = ('global_rules', 'case_sensitive', 'normalize_enabled', 'strip_spaces',
+                        'regex_timeout_ms', 'normalize_enabled', 'strip_spaces', 'strip_symbols')
+        split_keys = ('global_rules', 'case_sensitive', 'normalize_enabled', 'strip_spaces', 'strip_symbols',
                       'split_guard_enabled', 'split_window_seconds', 'split_max_items')
         decisions = {}
         for session in sessions:
@@ -614,7 +689,7 @@ class WordFilterPlugin(Star):
             self._matcher_cache_rebuilds += 1
         return matcher
 
-    _MATCH_KEYS = ('global_rules', 'case_sensitive', 'normalize_enabled', 'strip_spaces',
+    _MATCH_KEYS = ('global_rules', 'case_sensitive', 'normalize_enabled', 'strip_spaces', 'strip_symbols',
                    'use_ac_automaton', 'regex_timeout_ms')
 
     def _global_effective(self):
@@ -823,6 +898,7 @@ class WordFilterPlugin(Star):
                 rule = _find_llm_rule(
                     rules, old_word, "simple", self._effective(session_key)["case_sensitive"],
                     self._effective(session_key)["normalize_enabled"], self._effective(session_key)["strip_spaces"],
+                    self._effective(session_key)["strip_symbols"],
                 )
                 updated_behavior = _updated_llm_behavior(
                     rule, behavior, mute_duration, reply
@@ -870,7 +946,7 @@ class WordFilterPlugin(Star):
                 rule = _find_llm_rule(
                     self.settings["global_rules"], old_pattern, rule_type,
                     self.settings["case_sensitive"], self.settings["normalize_enabled"],
-                    self.settings["strip_spaces"],
+                    self.settings["strip_spaces"], self.settings["strip_symbols"],
                 )
                 updated_behavior = _updated_llm_behavior(
                     rule, behavior, mute_duration, reply
@@ -1548,6 +1624,9 @@ class WordFilterPlugin(Star):
                         "strip_spaces": payload.get(
                             "strip_spaces", self.settings["strip_spaces"]
                         ),
+                        "strip_symbols": payload.get(
+                            "strip_symbols", self.settings["strip_symbols"]
+                        ),
                         "split_guard_enabled": payload.get(
                             "split_guard_enabled", self.settings["split_guard_enabled"]
                         ),
@@ -1593,6 +1672,10 @@ class WordFilterPlugin(Star):
 
     async def _filter_blocked_words(self, event: AstrMessageEvent):
         platform_name = self._event_platform_name(event)
+        if not hasattr(self, '_observed_bot_accounts'):
+            self._observed_bot_accounts = {}
+        if getattr(event, 'bot', None) is not None:
+            self._observed_bot_accounts.setdefault(id(event.bot), set()).add(str(event.message_obj.self_id))
         raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
         if (
             platform_name == ONEBOT_PLATFORM_NAME

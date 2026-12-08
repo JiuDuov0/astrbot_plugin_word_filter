@@ -119,7 +119,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 plugin = self.module.WordFilterPlugin(context)
                 self.assertEqual(plugin.settings, self.module.normalize_settings({}))
                 self.assertTrue(plugin.database_path.is_file())
-                self.assertEqual(context.register_web_api.call_count, 9)
+                self.assertEqual(context.register_web_api.call_count, 10)
                 self.assertFalse(plugin.settings["use_ac_automaton"])
                 self.assertIn(f"/{self.module.PLUGIN_NAME}/rules/add", [call.args[0] for call in context.register_web_api.call_args_list])
                 settings = self.module.add_global_rule(plugin.settings, "word")

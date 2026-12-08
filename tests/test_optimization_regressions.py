@@ -49,6 +49,21 @@ class SplitRegressionTests(PluginBehaviorTests):
         self.plugin._save_settings(updated)
         self.assertFalse(await self.send_text("b"))
 
+    async def test_strip_symbols_split_guard_and_cache_invalidation(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "split_guard_enabled": True,
+            "global_rules": [{"type": "simple", "pattern": "色图"}],
+        })
+        self.assertFalse(await self.send_text("色.？"))
+        old_matcher = self.plugin._get_matcher(self.session)
+        updated = self.module.normalize_settings({**self.plugin.settings, "strip_symbols": True})
+        self.plugin._save_settings(updated)
+        self.assertIsNot(self.plugin._get_matcher(self.session), old_matcher)
+        self.assertFalse(await self.send_text("图"))
+        self.assertFalse(await self.send_text("色.？"))
+        self.assertTrue(await self.send_text("¥）图"))
+        self.assertTrue(await self.send_text("色.？”¥）图"))
+
     async def test_regex_worker_does_not_block_loop_and_is_bounded(self):
         release = threading.Event()
         started = threading.Event()

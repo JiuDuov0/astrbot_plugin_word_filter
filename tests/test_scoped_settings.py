@@ -43,14 +43,14 @@ class ScopedTests(unittest.IsolatedAsyncioTestCase):
         value = self.p._effective(self.g)
         self.assertEqual(value['behavior'], {'mode':'mute','reply':'','mute_duration':60})
         self.assertFalse(value['strip_spaces'])
-        self.assertEqual(value['whitelist_users'], [])
+        self.assertEqual(value['whitelist_users'], ['x'])
         self.assertTrue(self.p._effective(self.m.scope_key('aiocqhttp','B','G'))['strip_spaces'])
 
     async def test_two_bots_same_group_and_empty_rule_override(self):
         self.p._save_settings(self.m.normalize_settings({'global_rules':[{'type':'simple','pattern':'global'}],
             'bot_settings':{self.a:{'global_rules':[{'type':'simple','pattern':'onlyA'}]}},
             'group_settings':{self.g:{'global_rules':[]}}}))
-        for bot, group, text, expected in [('A','G','onlyA',False),('A','other','onlyA',True),('B','G','onlyA',False),('B','G','global',True)]:
+        for bot, group, text, expected in [('A','G','onlyA',True),('A','other','onlyA',True),('B','G','onlyA',False),('B','G','global',True)]:
             e=self.event(bot,group,text)
             _=[x async for x in self.p.filter_blocked_words(e)]
             self.assertEqual(e.stop_event.called,expected)
@@ -84,6 +84,50 @@ class ScopedTests(unittest.IsolatedAsyncioTestCase):
         response=await self.save({**target,'action':'save','patch':{}})
         self.assertFalse(response['settings']['strip_spaces'])
         self.assertEqual(response['overrides'],{})
+
+    async def test_strip_symbols_inheritance_persistence_and_group_tool(self):
+        self.p._save_settings(self.m.normalize_settings({
+            'global_rules': [{'type': 'simple', 'pattern': '色图'}],
+        }))
+        target = {'scope': 'bot', 'platform': 'aiocqhttp', 'bot_id': 'A'}
+        result = await self.save({**target, 'action': 'save', 'patch': {'strip_symbols': True}})
+        self.assertEqual(result['sources']['strip_symbols'], '机器人')
+        self.assertTrue(self.p._read_settings()['bot_settings'][self.a]['strip_symbols'])
+        event = self.event(text='色.？”¥）图')
+        self.assertEqual([x async for x in self.p.filter_blocked_words(event)], [])
+        event.stop_event.assert_called_once()
+        other = self.event(bot='B', text='色.？”¥）图')
+        _ = [x async for x in self.p.filter_blocked_words(other)]
+        other.stop_event.assert_not_called()
+        updated = await self.p.llm_update_session_word(self.event(role='admin'), '色。图', '色图', behavior='mute')
+        self.assertIn('已修改', updated)
+        result = await self.save({**target, 'action': 'save', 'patch': {}})
+        self.assertFalse(result['settings']['strip_symbols'])
+
+    async def test_strip_symbols_group_override_and_conflict_rejection(self):
+        self.p._save_settings(self.m.normalize_settings({
+            'strip_symbols': True,
+            'global_rules': [{'type': 'simple', 'pattern': '色图'}],
+        }))
+        target = {'scope': 'group', 'platform': 'aiocqhttp', 'bot_id': 'A', 'group_id': 'G'}
+        result = await self.save({**target, 'action': 'save', 'patch': {'strip_symbols': False}})
+        self.assertEqual(result['sources']['strip_symbols'], '当前群')
+        event = self.event(text='色。图')
+        _ = [x async for x in self.p.filter_blocked_words(event)]
+        event.stop_event.assert_not_called()
+        result = await self.save({**target, 'action': 'save', 'patch': {}})
+        self.assertTrue(result['settings']['strip_symbols'])
+        event = self.event(text='色。图')
+        _ = [x async for x in self.p.filter_blocked_words(event)]
+        event.stop_event.assert_called_once()
+
+        self.p._save_settings(self.m.normalize_settings({
+            'global_rules': [{'type': 'simple', 'pattern': 'a.b'}, {'type': 'simple', 'pattern': 'ab'}],
+        }))
+        result = await self.save({**target, 'action': 'save', 'patch': {'strip_symbols': True}})
+        self.assertEqual(result['status'], 400)
+        self.assertFalse(self.p._effective(self.g)['strip_symbols'])
+        self.assertFalse(self.p._read_settings()['strip_symbols'])
 
     async def test_invalid_scopes_and_values_rejected(self):
         for payload in [ {'scope':'wat'}, {'scope':'bot','platform':'','bot_id':'A'},
@@ -143,10 +187,10 @@ class ScopedTests(unittest.IsolatedAsyncioTestCase):
             'global_rules': [{'type': 'simple', 'pattern': 'a b'}],
             'group_settings': {self.g: {'strip_spaces': True}}}))
         self.assertIsNotNone(self.p._get_matcher(self.g).find_match('ab').matched_rule)
-        result = await self.p.llm_update_session_word(self.event(role='admin'), 'a b', 'changed')
+        result = await self.p.llm_update_session_word(self.event(role='admin'), 'a b', 'ab', behavior='mute', mute_duration=60)
         self.assertIn('已修改', result)
         self.assertEqual(self.p.settings['global_rules'][0]['pattern'], 'a b')
-        self.assertEqual(self.p._effective(self.g)['global_rules'][0]['pattern'], 'changed')
+        self.assertEqual(self.p._effective(self.g)['global_rules'][0]['pattern'], 'ab')
 
     async def test_fivefix_hot_matcher_does_not_resolve_or_copy(self):
         self.p._save_settings(self.m.normalize_settings({'bot_settings': {self.a: {'strip_spaces': True}}}))
@@ -218,3 +262,41 @@ class ScopedTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*(self.p._run_leave_cleanup(self.g, str(index), 1) for index in range(10)))
         self.assertEqual(event.bot.call_action.await_count, 1)
         self.assertEqual(await self.p._run_db(self.p._mute_history.pending_leave_cleanups), [])
+
+    async def test_additive_tiers_rules_and_whitelist_priority(self):
+        self.p._save_settings(self.m.normalize_settings({
+            'global_rules':[{'type':'simple','pattern':'spam','behavior':{'mode':'silent'}}],
+            'whitelist_users':['global'], 'mute_policy':{'tiers':[{'count':2,'duration':20},{'count':4,'duration':40}]},
+            'bot_settings':{self.a:{'global_rules':[{'type':'simple','pattern':'spam','behavior':{'mode':'mute'}}], 'whitelist_users':['bot'], 'mute_policy':{'tiers':[{'count':2,'duration':60}]}}},
+            'group_settings':{self.g:{'global_rules':[{'type':'simple','pattern':'spam','behavior':{'mode':'kick'}}], 'whitelist_users':['group'], 'mute_policy':{'tiers':[{'count':2,'duration':90},{'count':3,'duration':100}]}}}}))
+        resolved=self.p._effective(self.g)
+        self.assertEqual(resolved['global_rules'][0]['behavior']['mode'],'kick')
+        self.assertEqual(resolved['whitelist_users'],['global','bot','group'])
+        self.assertEqual(resolved['mute_policy']['tiers'],[{'count':2,'duration':90},{'count':3,'duration':100},{'count':4,'duration':40}])
+        await self.save({'scope':'group','platform':'aiocqhttp','bot_id':'A','group_id':'G','action':'save','patch':{}})
+        self.assertEqual(self.p._effective(self.g)['global_rules'][0]['behavior']['mode'],'mute')
+
+    async def test_discovery_uses_login_account_not_instance_name(self):
+        client=types.SimpleNamespace(call_action=AsyncMock(return_value={'user_id':12345}))
+        instance=types.SimpleNamespace(config={'id':'default','type':'aiocqhttp'},get_client=lambda:client)
+        self.p.context=types.SimpleNamespace(platform_manager=types.SimpleNamespace(get_insts=lambda:[instance]))
+        response=await self.p.discover_robots()
+        self.assertEqual(response['robots'][0]['bot_id'],'12345')
+        self.assertEqual(response['robots'][0]['name'],'default')
+        await self.p.discover_robots()
+        self.assertEqual(client.call_action.await_count,1)
+
+    async def test_discovery_failure_does_not_guess_account(self):
+        client=types.SimpleNamespace(call_action=AsyncMock(side_effect=RuntimeError('offline')))
+        instance=types.SimpleNamespace(config={'id':'default','type':'aiocqhttp'},get_client=lambda:client)
+        self.p.context=types.SimpleNamespace(platform_manager=types.SimpleNamespace(get_insts=lambda:[instance]))
+        response=await self.p.discover_robots()
+        self.assertEqual(response['robots'][0]['bot_id'],'')
+
+    async def test_revision_conflict_does_not_overwrite(self):
+        response=await self.save({'scope':'global','action':'get'})
+        revision=response['revision']
+        await self.save({'scope':'global','action':'save','patch':{'strip_spaces':True}})
+        conflict=await self.save({'scope':'global','action':'save','revision':revision,'patch':{'strip_spaces':False}})
+        self.assertEqual(conflict['status'],400)
+        self.assertTrue(self.p.settings['strip_spaces'])

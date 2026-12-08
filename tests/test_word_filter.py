@@ -57,6 +57,44 @@ class RuleMatcherTests(unittest.TestCase):
         self.assertIsNotNone(matcher.find_match("f\u200boo bar").matched_rule)
         self.assertIsNotNone(matcher.find_match("ｆｏｏ bar").matched_rule)
 
+    def test_strip_symbols_matches_unicode_punctuation_and_symbols(self):
+        text = '色.？”¥）図、图'
+        for use_ac in (False, True):
+            with self.subTest(use_ac=use_ac):
+                settings = normalize_settings({
+                    "strip_symbols": True, "use_ac_automaton": use_ac,
+                    "global_rules": [{"type": "simple", "pattern": "色図图"}],
+                })
+                matcher = RuleMatcher(settings)
+                self.assertIsNotNone(matcher.find_match(text).matched_rule)
+                self.assertIsNone(matcher.find_match("色 図图").matched_rule)
+                self.assertEqual(normalize_text("色.？”¥）图", strip_symbols=True), "色图")
+                self.assertIsNotNone(matcher.find_match("色❤️図、图").matched_rule)
+                settings["strip_spaces"] = True
+                self.assertIsNotNone(RuleMatcher(settings).find_match("色 🐱 図 图").matched_rule)
+                settings["normalize_enabled"] = False
+                self.assertIsNone(RuleMatcher(settings).find_match(text).matched_rule)
+                settings["normalize_enabled"] = True
+                settings["strip_symbols"] = False
+                self.assertIsNone(RuleMatcher(settings).find_match(text).matched_rule)
+
+    def test_strip_symbols_preserves_regex_and_validates_rules(self):
+        matcher = RuleMatcher(normalize_settings({
+            "strip_symbols": True,
+            "global_rules": [{"type": "regex", "pattern": r"色[.?]图"}],
+        }))
+        self.assertIsNotNone(matcher.find_match("色.图").matched_rule)
+        self.assertIsNotNone(matcher.find_match("色？图").matched_rule)
+        self.assertIsNone(matcher.find_match("色图").matched_rule)
+        with self.assertRaisesRegex(ValueError, "归一化后不能为空"):
+            normalize_settings({"strip_symbols": True, "global_rules": [{"type": "simple", "pattern": "!?¥"}]})
+        with self.assertRaisesRegex(ValueError, "重复"):
+            normalize_settings({"strip_symbols": True, "global_rules": [
+                {"type": "simple", "pattern": "色图"}, {"type": "simple", "pattern": "色.图"},
+            ]})
+        settings = normalize_settings({"strip_symbols": True, "global_rules": [{"type": "simple", "pattern": "色图"}]})
+        self.assertEqual(remove_global_word(settings, "色。图")["global_rules"], [])
+
     def test_disabling_normalization_preserves_original_simple_text(self):
         matcher = RuleMatcher(normalize_settings({
             "normalize_enabled": False,
@@ -114,7 +152,7 @@ class RuleMatcherTests(unittest.TestCase):
     def test_split_settings_validate_types_and_ranges(self):
         self.assertEqual(normalize_settings({})["split_window_seconds"], 2.0)
         for config in (
-            {"normalize_enabled": 1}, {"strip_spaces": 1}, {"split_guard_enabled": 1},
+            {"normalize_enabled": 1}, {"strip_spaces": 1}, {"strip_symbols": 1}, {"split_guard_enabled": 1},
             {"split_window_seconds": True}, {"split_window_seconds": 0.49},
             {"split_window_seconds": 10.1}, {"split_max_items": True},
             {"split_max_items": 1}, {"split_max_items": 11},

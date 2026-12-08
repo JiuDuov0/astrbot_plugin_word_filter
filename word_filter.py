@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
 from time import monotonic
+from unicodedata import category
 from uuid import uuid4
 
 import regex
@@ -39,13 +40,21 @@ VALID_BEHAVIOR_MODES = {
 }
 
 
-def normalize_text(value: str | None, strip_spaces: bool = False) -> str:
+def normalize_text(
+    value: str | None, strip_spaces: bool = False, strip_symbols: bool = False
+) -> str:
     if value is None:
         return ""
     translation = (
         _STRIP_SPACES_TRANSLATION if strip_spaces else _NORMALIZATION_TRANSLATION
     )
-    return value.translate(translation)
+    normalized = value.translate(translation)
+    if strip_symbols:
+        normalized = "".join(
+            char for char in normalized
+            if category(char)[0] not in {"P", "S"} and char not in "\ufe0e\ufe0f\u20e3"
+        )
+    return normalized
 
 
 @dataclass(frozen=True)
@@ -66,7 +75,7 @@ def normalize_settings(payload: object) -> dict:
         raise ValueError("设置内容必须是 JSON 对象")
     allowed_fields = {
         "global_rules", "session_rules", "case_sensitive", "use_ac_automaton",
-        "regex_timeout_ms", "behavior", "normalize_enabled", "strip_spaces",
+        "regex_timeout_ms", "behavior", "normalize_enabled", "strip_spaces", "strip_symbols",
         "split_guard_enabled", "split_window_seconds", "split_max_items",
         "whitelist_groups", "whitelist_users", "mute_policy", "session_mute_policies", "bot_settings", "group_settings",
     }
@@ -77,6 +86,7 @@ def normalize_settings(payload: object) -> dict:
     use_ac_automaton = payload.get("use_ac_automaton", False)
     normalize_enabled = payload.get("normalize_enabled", True)
     strip_spaces = payload.get("strip_spaces", False)
+    strip_symbols = payload.get("strip_symbols", False)
     split_guard_enabled = payload.get("split_guard_enabled", False)
     split_window_seconds = payload.get(
         "split_window_seconds", DEFAULT_SPLIT_WINDOW_SECONDS
@@ -90,6 +100,8 @@ def normalize_settings(payload: object) -> dict:
         raise ValueError("文本归一化选项必须为布尔值")
     if not isinstance(strip_spaces, bool):
         raise ValueError("去除空格选项必须为布尔值")
+    if not isinstance(strip_symbols, bool):
+        raise ValueError("去除所有符号选项必须为布尔值")
     if not isinstance(split_guard_enabled, bool):
         raise ValueError("拆条检测选项必须为布尔值")
     if (
@@ -119,7 +131,7 @@ def normalize_settings(payload: object) -> dict:
     global_rules = payload.get("global_rules", [])
     normalized_global = _normalize_rule_list(
         global_rules, case_sensitive, allow_regex=True,
-        normalize_enabled=normalize_enabled, strip_spaces=strip_spaces,
+        normalize_enabled=normalize_enabled, strip_spaces=strip_spaces, strip_symbols=strip_symbols,
     )
     global_keys = set()
     for rule in normalized_global:
@@ -147,7 +159,7 @@ def normalize_settings(payload: object) -> dict:
             raise ValueError("会话标识无效")
         normalized_rules = _normalize_rule_list(
             rules, case_sensitive, allow_regex=False, existing_ids=global_ids,
-            normalize_enabled=normalize_enabled, strip_spaces=strip_spaces,
+            normalize_enabled=normalize_enabled, strip_spaces=strip_spaces, strip_symbols=strip_symbols,
         )
         session_keys = set()
         for rule in normalized_rules:
@@ -229,6 +241,7 @@ def normalize_settings(payload: object) -> dict:
         "regex_timeout_ms": regex_timeout_ms,
         "normalize_enabled": normalize_enabled,
         "strip_spaces": strip_spaces,
+        "strip_symbols": strip_symbols,
         "split_guard_enabled": split_guard_enabled,
         "split_window_seconds": float(split_window_seconds),
         "split_max_items": split_max_items,
@@ -336,6 +349,7 @@ def _normalize_rule_list(
     existing_ids: set[str] | None = None,
     normalize_enabled: bool = True,
     strip_spaces: bool = False,
+    strip_symbols: bool = False,
 ) -> list[dict]:
     if not isinstance(rules, list) or len(rules) > MAX_RULES:
         raise ValueError(f"屏蔽规则必须是列表，且不能超过 {MAX_RULES} 条")
@@ -357,7 +371,7 @@ def _normalize_rule_list(
         if rule_type == "simple":
             pattern = pattern.strip()
             if normalize_enabled:
-                pattern = normalize_text(pattern, strip_spaces).strip()
+                pattern = normalize_text(pattern, strip_spaces, strip_symbols).strip()
             if not pattern:
                 raise ValueError("屏蔽内容归一化后不能为空")
         if len(pattern) > MAX_PATTERN_LENGTH:
@@ -475,6 +489,7 @@ def add_global_rule(
         allow_regex=True,
         normalize_enabled=normalized["normalize_enabled"],
         strip_spaces=normalized["strip_spaces"],
+        strip_symbols=normalized["strip_symbols"],
     )[0]
     key = _rule_key(candidate, normalized["case_sensitive"])
     if any(
@@ -501,7 +516,7 @@ def remove_global_rule(settings: dict, pattern: str, rule_type: str = "simple") 
     if rule_type == "simple":
         pattern = pattern.strip()
         if normalized["normalize_enabled"]:
-            pattern = normalize_text(pattern, normalized["strip_spaces"]).strip()
+            pattern = normalize_text(pattern, normalized["strip_spaces"], normalized["strip_symbols"]).strip()
     key = _rule_key(
         {"type": rule_type, "pattern": pattern}, normalized["case_sensitive"]
     )
@@ -540,6 +555,7 @@ def add_session_word(
         allow_regex=False,
         normalize_enabled=normalized["normalize_enabled"],
         strip_spaces=normalized["strip_spaces"],
+        strip_symbols=normalized["strip_symbols"],
     )[0]
     key = _rule_key(candidate, normalized["case_sensitive"])
     if any(
@@ -568,7 +584,7 @@ def remove_session_word(settings: dict, session_key: str, word: str) -> dict:
     normalized = normalize_settings(settings)
     word = word.strip()
     if normalized["normalize_enabled"]:
-        word = normalize_text(word, normalized["strip_spaces"]).strip()
+        word = normalize_text(word, normalized["strip_spaces"], normalized["strip_symbols"]).strip()
     key = _rule_key({"type": "simple", "pattern": word}, normalized["case_sensitive"])
     rules = normalized["session_rules"].get(session_key, [])
     remaining = [
@@ -600,6 +616,7 @@ def update_rule(
         [rule], normalized["case_sensitive"], allow_regex=session_key is None,
         normalize_enabled=normalized["normalize_enabled"],
         strip_spaces=normalized["strip_spaces"],
+        strip_symbols=normalized["strip_symbols"],
     )[0]
     rules[index] = candidate
     if session_key is None:
@@ -627,6 +644,7 @@ class RuleMatcher:
         self.case_sensitive = settings["case_sensitive"]
         self.normalize_enabled = settings.get("normalize_enabled", True)
         self.strip_spaces = settings.get("strip_spaces", False)
+        self.strip_symbols = settings.get("strip_symbols", False)
         self.regex_timeout_seconds = settings["regex_timeout_ms"] / 1000
         global_rules = settings["global_rules"]
         rules = [*global_rules, *(session_rules or [])]
@@ -634,7 +652,7 @@ class RuleMatcher:
         self._simple_rules = [rule for rule in rules if rule["type"] == "simple"]
         simple_patterns = [
             (
-                normalize_text(rule["pattern"], self.strip_spaces)
+                normalize_text(rule["pattern"], self.strip_spaces, self.strip_symbols)
                 if self.normalize_enabled else rule["pattern"],
                 rule,
             )
@@ -671,7 +689,7 @@ class RuleMatcher:
 
     def normalize_message(self, message: str) -> str:
         return (
-            normalize_text(message, self.strip_spaces)
+            normalize_text(message, self.strip_spaces, self.strip_symbols)
             if self.normalize_enabled else message
         )
 
@@ -711,8 +729,8 @@ class RuleMatcher:
         if normalized_message is None:
             normalized_message = self.normalize_message(message)
         regex_message = (
-            normalize_text(message, strip_spaces=False)
-            if self.normalize_enabled and self.strip_spaces
+            normalize_text(message)
+            if self.normalize_enabled and (self.strip_spaces or self.strip_symbols)
             else message if not self.normalize_enabled else normalized_message
         )
         deadline = monotonic() + self.regex_timeout_seconds

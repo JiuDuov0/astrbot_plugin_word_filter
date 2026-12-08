@@ -7,9 +7,15 @@ from pathlib import Path
 from .word_filter import normalize_settings
 from .scoped_settings import import_legacy
 
-CURRENT_SCHEMA_VERSION = 3
-# Development SQLite schemas intentionally unsupported; only legacy JSON is imported.
-MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {}
+CURRENT_SCHEMA_VERSION = 4
+
+
+def _migrate_v3_to_v4(connection: sqlite3.Connection) -> None:
+    connection.execute("INSERT INTO settings (key, value) VALUES ('strip_symbols', 'false')")
+
+
+# Development SQLite schemas before v3 intentionally unsupported; legacy JSON is imported.
+MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {3: _migrate_v3_to_v4}
 
 
 class SettingsStore:

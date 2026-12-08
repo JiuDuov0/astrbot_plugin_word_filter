@@ -1,62 +1,22 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const fs = require('node:fs/promises');
-const path = require('node:path');
-class Element {
- constructor(tag='div'){this.tag=tag;this.children=[];this.listeners={};this.value='';this.checked=false;this.disabled=false;this.textContent='';}
- append(...items){this.children.push(...items);}
- replaceChildren(...items){this.children=items;}
- addEventListener(name,fn){this.listeners[name]=fn;}
- async fire(name){if(!this.disabled) await this.listeners[name]?.({preventDefault(){}});}
-}
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs/promises'),path=require('node:path');
 let sequence=0;
 async function setup(){
- const ids=['scope','platform','bot','group','load','save','reset','source','status','fields'];
- const e=Object.fromEntries(ids.map(id=>[id,new Element()]));
- e.scope.value='global';e.platform.value='aiocqhttp';e.bot.value='A';e.group.value='G';
- const calls=[];
- const defaults={global_rules:[],behavior:{mode:'silent',reply:'',mute_duration:600},mute_policy:{enabled:false,tiers:[],kick_count:0,kick_days:0,leave_cleanup_enabled:false,leave_cleanup_hours:24},whitelist_groups:[],whitelist_users:[],case_sensitive:false,use_ac_automaton:false,normalize_enabled:true,strip_spaces:false,split_guard_enabled:false,split_window_seconds:2,split_max_items:5,regex_timeout_ms:50};
- let overrides={};let fail=false;let gate=null;let confirms=true;
- global.document={getElementById:id=>{assert.ok(e[id],id);return e[id];},createElement:tag=>new Element(tag)};
- global.window={confirm:()=>confirms,addEventListener(){},AstrBotPluginView:{ready:async()=>{},download:async()=>{},apiPost:async(route,payload)=>{
-  calls.push(structuredClone(payload)); if(gate)await gate; if(fail)throw Error('save failed');
-  if(payload.action==='save')overrides=payload.patch;
-  return {settings:{...defaults,...overrides},overrides:payload.scope==='global'?defaults:overrides,sources:Object.fromEntries(Object.keys(defaults).map(k=>[k,'全局'])),field_sources:{}};
- }}};
- const source=await fs.readFile(path.join(__dirname,'../views/settings/scoped.js'),'utf8');
- await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}#${sequence++}`);
- const row=label=>e.fields.children.find(section=>section.children[0].textContent===label);
- return {e,calls,row,setFail:value=>fail=value,setGate:value=>gate=value,setConfirm:value=>confirms=value};
+ const all=[],ids={};
+ class Element{constructor(tag='div'){this.tag=tag;this.children=[];this.listeners={};this.value='';this.checked=false;this.hidden=false;this.disabled=false;this.textContent='';all.push(this);}set id(v){this._id=v;ids[v]=this;}get id(){return this._id;}append(...items){this.children.push(...items);}replaceChildren(...items){this.children=items;}addEventListener(n,fn){this.listeners[n]=fn;}async fire(n){if(!this.disabled)await this.listeners[n]?.({preventDefault(){}});}}
+ const html=await fs.readFile(path.join(__dirname,'../views/settings/index.html'),'utf8');for(const m of html.matchAll(/id="([^"]+)"/g)){const e=new Element();e.id=m[1];}
+ ids.scope.value='global';ids.platform.value='aiocqhttp';ids['page-size'].value='10';ids['tier-unit'].value='1';
+ const defaults={global_rules:[],behavior:{mode:'silent',reply:'',mute_duration:600},mute_policy:{enabled:false,tiers:[],kick_count:0,kick_days:0,leave_cleanup_enabled:false,leave_cleanup_hours:24},whitelist_groups:[],whitelist_users:[],case_sensitive:false,use_ac_automaton:false,normalize_enabled:true,strip_spaces:false,strip_symbols:false,split_guard_enabled:false,split_window_seconds:2,split_max_items:5,regex_timeout_ms:50};
+ const calls=[];let fail=false;let own={};
+ global.document={getElementById:id=>{assert.ok(ids[id],`missing ${id}`);return ids[id];},createElement:tag=>new Element(tag),querySelectorAll:()=>all.filter(e=>['input','select','button'].includes(e.tag))};
+ global.window={confirm:()=>true,prompt:()=>null,addEventListener(){},AstrBotPluginView:{ready:async()=>{},download:async()=>{},apiGet:async()=>({robots:[{name:'default',platform:'aiocqhttp',bot_id:'12345',status:'已获取'}]}),apiPost:async(route,payload)=>{calls.push(structuredClone(payload));if(fail)throw Error('save failed');if(payload.action==='save')own=payload.patch;const settings={...structuredClone(defaults),...own,behavior:{...defaults.behavior,...own.behavior},mute_policy:{...defaults.mute_policy,...own.mute_policy}};return {settings,overrides:payload.scope==='global'?settings:own,sources:{},field_sources:{},rule_sources:settings.global_rules.map(()=>payload.scope==='global'?'全局':'当前群'),tier_sources:[],revision:'version'};}}};
+ const source=await fs.readFile(path.join(__dirname,'../views/settings/scoped.js'),'utf8');await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}#${sequence++}`);
+ return {ids,calls,all,setFail:v=>fail=v};
 }
-test('loads global and bot fields, displays inheritance',async()=>{
- const {e,calls,row}=await setup();assert.equal(calls[0].scope,'global');
- e.scope.value='bot';await e.load.fire('click');
- assert.equal(calls.at(-1).bot_id,'A');assert.equal(row('去空格').children[1].children[0].checked,false);
- assert.match(row('去空格').children[2].textContent,/继承中/);
-});
-test('explicit false and empty arrays saved, unset fields inherit',async()=>{
- const {e,calls,row}=await setup();e.scope.value='group';await e.load.fire('click');
- for(const label of ['去空格','用户白名单']){const r=row(label);const check=r.children[1].children[0];check.checked=true;await check.fire('change');}
- row('去空格').children[3].checked=false;row('用户白名单').children[3].value='[]';
- await e.save.fire('click');assert.deepEqual(calls.at(-1).patch,{strip_spaces:false,whitelist_users:[]});
- assert.equal(calls.at(-1).group_id,'G');
-});
-test('changing target requires reload and reset restores inheritance',async()=>{
- const {e,calls}=await setup();e.scope.value='bot';await e.save.fire('click');assert.match(e.status.textContent,/先加载/);
- await e.load.fire('click');await e.reset.fire('click');assert.deepEqual(calls.at(-1).patch,{});
-});
-test('malformed JSON never sends a save',async()=>{
- const {e,calls,row}=await setup();row('屏蔽规则列表').children[3].value='{';const n=calls.length;
- await e.save.fire('click');assert.equal(calls.length,n);assert.equal(e.save.disabled,false);
-});
-test('save failure unlocks controls and retains draft',async()=>{
- const {e,row,setFail}=await setup();row('屏蔽规则列表').children[3].value='[{"type":"simple","pattern":"draft"}]';setFail(true);
- await e.save.fire('click');assert.match(e.status.textContent,/save failed/);assert.match(row('屏蔽规则列表').children[3].value,/draft/);assert.equal(e.save.disabled,false);
-});
-test('busy guard prevents concurrent mutations',async()=>{
- const {e,setGate}=await setup();let release;setGate(new Promise(resolve=>release=resolve));const saving=e.save.fire('click');assert.equal(e.load.disabled,true);assert.equal(e.reset.disabled,true);release();await saving;assert.equal(e.load.disabled,false);
-});
-test('HTML uses active module and contains all referenced controls',async()=>{
- const root=path.join(__dirname,'../views/settings');const html=await fs.readFile(path.join(root,'index.html'),'utf8');assert.match(html,/scoped.js/);
- for(const id of ['scope','platform','bot','group','load','save','reset','source','status','fields'])assert.ok(html.includes(`id="${id}"`));
-});
+test('auto selects the only known robot and hides irrelevant targets',async()=>{const {ids}=await setup();assert.equal(ids.bot.value,'12345');assert.equal(ids['robot-target'].hidden,true);ids.scope.value='bot';await ids.scope.fire('change');assert.equal(ids['robot-target'].hidden,false);assert.equal(ids['group-target'].hidden,true);ids.scope.value='group';await ids.scope.fire('change');assert.equal(ids['group-target'].hidden,false);});
+test('symbol stripping depends on normalization and is saved',async()=>{const {ids,calls}=await setup();const wrap=ids['strip-symbols-setting'];assert.equal(wrap.hidden,false);const control=wrap.children[0].children[1];control.checked=true;await control.fire('change');await ids.save.fire('click');assert.equal(calls.at(-1).patch.strip_symbols,true);const normal=ids.settings.children.find(e=>e.children[0]?.textContent==='文本归一化').children[1];normal.checked=false;await normal.fire('change');assert.equal(ids['strip-symbols-setting'].hidden,true);normal.checked=true;await normal.fire('change');assert.equal(ids['strip-symbols-setting'].hidden,false);});
+test('save hidden until scalar change, sends optimistic revision',async()=>{const {ids,calls}=await setup();assert.equal(ids.save.hidden,true);const row=ids.settings.children.find(e=>e.children[0]?.textContent==='AC 自动机');const control=row.children[1];control.checked=true;await control.fire('change');assert.equal(ids.save.hidden,false);await ids.save.fire('click');assert.equal(calls.at(-1).patch.use_ac_automaton,true);assert.equal(calls.at(-1).revision,'version');assert.equal(ids.save.hidden,true);});
+test('rule form adds, edits and deletes without JSON fields',async()=>{const {ids,calls,all}=await setup();await ids['add-rule'].fire('click');const panel=ids['rule-editor'];panel.children[1].value='spam';await panel.children.at(-2).fire('click');assert.equal(calls.at(-1).patch.global_rules[0].pattern,'spam');assert.equal(all.some(e=>e.tag==='textarea'),false);assert.equal(ids.rules.children.length,1);});
+test('unsaved form blocks list mutations',async()=>{const {ids,calls}=await setup();const control=ids.settings.children[0].children[1];control.checked=true;await control.fire('change');const n=calls.length;await ids['add-rule'].fire('click');assert.equal(calls.length,n);assert.match(ids.status.textContent,/先保存/);});
+test('tier unit conversion and whitelist addition',async()=>{const {ids,calls}=await setup();ids['tier-count'].value='2';ids['tier-duration'].value='20';ids['tier-unit'].value='60';await ids['add-tier'].fire('click');assert.deepEqual(calls.at(-1).patch.mute_policy.tiers,[{count:2,duration:1200}]);ids['input-whitelist_users'].value='42';await ids['add-whitelist_users'].fire('click');assert.deepEqual(calls.at(-1).patch.whitelist_users,['42']);});
+test('failure preserves form and nononebot hides punishment policy',async()=>{const {ids,setFail}=await setup();const c=ids.settings.children[0].children[1];c.checked=true;await c.fire('change');setFail(true);await ids.save.fire('click');assert.match(ids.status.textContent,/save failed/);assert.equal(ids.save.hidden,false);setFail(false);ids.scope.value='bot';ids.platform.value='discord';ids.bot.value='other';await ids.load.fire('click');assert.equal(ids['tier-section'].hidden,true);});
+test('save is above lists and source has no JSON editor or override checkbox',async()=>{const html=await fs.readFile(path.join(__dirname,'../views/settings/index.html'),'utf8');assert.ok(html.indexOf('id="save"')<html.indexOf('id="rules"'));assert.doesNotMatch(html,/<textarea/);assert.doesNotMatch(html,/本级覆盖/);});

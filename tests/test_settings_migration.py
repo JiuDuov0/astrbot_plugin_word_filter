@@ -123,6 +123,19 @@ class SettingsMigrationTests(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute("SELECT value FROM settings_metadata").fetchone()[0], "999")
 
+    def test_v3_database_migrates_with_symbol_stripping_disabled(self):
+        original, _ = self.store.initialize(self.legacy)
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("DELETE FROM settings WHERE key = 'strip_symbols'")
+            connection.execute("UPDATE settings_metadata SET value = '3' WHERE key = 'schema_version'")
+        migrated, imported = self.store.initialize(self.legacy)
+        self.assertFalse(imported)
+        self.assertEqual(migrated, original)
+        self.assertFalse(migrated['strip_symbols'])
+        self.assertEqual(self.store.load(), migrated)
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(connection.execute("SELECT value FROM settings_metadata WHERE key = 'schema_version'").fetchone()[0], '4')
+
     def test_read_rejects_missing_and_unknown_settings_keys(self):
         self.store.initialize(self.legacy)
         with closing(sqlite3.connect(self.database)) as connection, connection:

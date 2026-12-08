@@ -1,15 +1,16 @@
 import asyncio
 import io
 import json
-import os
 import re
+import sqlite3
 import sys
-import tempfile
 import zipfile
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
+from time import monotonic, time
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -17,12 +18,15 @@ from astrbot.api.star import Context, Star
 from astrbot.api.util import get_astrbot_plugin_data_path
 from astrbot.api.web import error_response, json_response, request, stream_response
 
+from .mute_history import MuteHistory
+from .settings_store import SettingsStore
 from .word_filter import (
     RuleMatcher,
     add_global_rule,
     add_session_word,
     make_group_session_key,
     normalize_settings,
+    normalize_text,
     remove_global_rule,
     remove_rule_by_id,
     remove_session_word,
@@ -31,6 +35,8 @@ from .word_filter import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_word_filter"
+MATCHER_CACHE_MAX_SIZE = 128
+MATCHER_CACHE_LOG_INTERVAL = 1000
 COMMAND_BEHAVIOR_MODES = {
     "静默": "silent",
     "回复": "reply",
@@ -40,6 +46,8 @@ COMMAND_BEHAVIOR_MODES = {
     "撤回禁言踢出": "recall_mute_kick",
 }
 COMMAND_BEHAVIOR_LABELS = {value: key for key, value in COMMAND_BEHAVIOR_MODES.items()}
+ONEBOT_ACTION_MODES = {"recall", "mute", "kick", "recall_mute_kick"}
+ONEBOT_PLATFORM_NAME = "aiocqhttp"
 COMMAND_USAGE = "可选参数：--行为 静默|回复|撤回|禁言|踢出|撤回禁言踢出 [--秒 秒数]"
 
 
@@ -90,6 +98,36 @@ def _format_llm_rule_behavior(behavior: dict, settings: dict) -> str:
     return text
 
 
+def _find_llm_rule(
+    rules: list[dict], pattern: str, rule_type: str, case_sensitive: bool
+) -> dict:
+    if not isinstance(pattern, str):
+        raise ValueError("原规则内容必须是字符串")
+    normalized_pattern = pattern.strip() if rule_type == "simple" else pattern
+    key = (
+        normalized_pattern
+        if case_sensitive or rule_type == "regex"
+        else normalized_pattern.casefold()
+    )
+    for rule in rules:
+        rule_key = rule["pattern"]
+        if rule_type == "simple" and not case_sensitive:
+            rule_key = rule_key.casefold()
+        if rule["type"] == rule_type and rule_key == key:
+            return rule
+    raise ValueError("未找到指定的规则，请确认原内容和规则类型")
+
+
+def _updated_llm_behavior(
+    rule: dict, behavior: str | None, mute_duration: int | None, reply: str | None
+) -> dict | None:
+    if behavior is None:
+        if mute_duration is not None or reply is not None:
+            raise ValueError("请指定行为后再设置禁言时长或提示内容")
+        return rule.get("behavior")
+    return _llm_rule_behavior(behavior, mute_duration, reply)
+
+
 def _parse_rule_command_options(value: str) -> tuple[str, dict | None]:
     marker = re.search(r"\s+--行为\s+", value)
     if marker is None:
@@ -137,21 +175,27 @@ def _parse_regex_json(value: str, action: str) -> tuple[str, dict | None]:
 class WordFilterPlugin(Star):
     def __init__(self, context: Context):
         super().__init__(context)
-        self.rules_path = (
-            Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME / "rules.json"
-        )
-        self.rules_path.parent.mkdir(parents=True, exist_ok=True)
+        data_path = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
+        data_path.mkdir(parents=True, exist_ok=True)
+        self.database_path = data_path / "mute_history.sqlite3"
         self._timed_out_patterns: set[str] = set()
+        self._split_buffers = OrderedDict()
         self._reported_action_failures: set[tuple[str, str]] = set()
+        self._reported_unsupported_actions: set[str] = set()
+        self._seen_platforms: set[str] = set()
         self._settings_lock = asyncio.Lock()
+        self._mute_lock = asyncio.Lock()
+        self._mute_history = None
 
-        if self.rules_path.exists():
-            self.settings = self._read_settings()
-        else:
-            self.settings = normalize_settings({})
-            self._write_settings(self.settings)
+        self.settings, imported = SettingsStore(self.database_path).initialize(data_path / "rules.json")
+        if imported:
+            logger.info("已将旧版 rules.json 导入 SQLite 数据库；后续以数据库为准")
 
         self._matcher_cache = OrderedDict()
+        self._matcher_cache_accesses = 0
+        self._matcher_cache_hits = 0
+        self._matcher_cache_rebuilds = 0
+        self._matcher_cache_evictions = 0
         context.register_web_api(
             f"/{PLUGIN_NAME}/rules",
             self.get_rules,
@@ -196,31 +240,70 @@ class WordFilterPlugin(Star):
         )
 
     def _read_settings(self) -> dict:
-        with self.rules_path.open("r", encoding="utf-8") as settings_file:
-            return normalize_settings(json.load(settings_file))
+        return SettingsStore(self.database_path).load()
 
     def _write_settings(self, settings: dict) -> None:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            dir=self.rules_path.parent,
-            prefix="rules-",
-            suffix=".tmp",
-            delete=False,
-        ) as settings_file:
-            temporary_path = Path(settings_file.name)
-            json.dump(settings, settings_file, ensure_ascii=False, indent=2)
-            settings_file.write("\n")
-            settings_file.flush()
-            os.fsync(settings_file.fileno())
-        try:
-            os.replace(temporary_path, self.rules_path)
-        except OSError:
-            temporary_path.unlink(missing_ok=True)
-            raise
+        SettingsStore(self.database_path).save(settings)
 
     async def get_rules(self):
-        return json_response(self.settings)
+        return json_response({
+            **self.settings,
+            "supports_onebot_actions": ONEBOT_PLATFORM_NAME in self._seen_platforms,
+        })
+
+    @staticmethod
+    def _event_platform_name(event: AstrMessageEvent) -> str:
+        platform_name = event.get_platform_name()
+        return platform_name if isinstance(platform_name, str) else str(platform_name)
+
+    def _supports_onebot_actions(self, event: AstrMessageEvent | None = None) -> bool:
+        if event is not None:
+            return self._event_platform_name(event) == ONEBOT_PLATFORM_NAME
+
+        context = getattr(self, "context", None)
+        platform_manager = getattr(context, "platform_manager", None)
+        get_insts = getattr(platform_manager, "get_insts", None)
+        if callable(get_insts):
+            instances = get_insts()
+            if instances is not None:
+                return any(
+                    getattr(instance, "config", {}).get("type") == ONEBOT_PLATFORM_NAME
+                    for instance in instances
+                    if isinstance(getattr(instance, "config", None), dict)
+                )
+        return ONEBOT_PLATFORM_NAME in self._seen_platforms
+
+    @staticmethod
+    def _requires_onebot_actions(behavior: dict | None) -> bool:
+        return isinstance(behavior, dict) and behavior.get("mode") in ONEBOT_ACTION_MODES
+
+    @staticmethod
+    def _action_signature(behavior: dict | None) -> tuple | None:
+        if not WordFilterPlugin._requires_onebot_actions(behavior):
+            return None
+        mode = behavior["mode"]
+        duration = behavior.get("mute_duration") if mode in {"mute", "recall_mute_kick"} else None
+        return mode, duration
+
+    @staticmethod
+    def _validate_action_change(
+        previous: dict | None, updated: dict | None, supports_actions: bool
+    ) -> None:
+        signature = WordFilterPlugin._action_signature(updated)
+        if signature is not None and not supports_actions:
+            if signature != WordFilterPlugin._action_signature(previous):
+                raise ValueError("撤回、禁言和踢出仅支持 aiocqhttp 平台")
+
+    @staticmethod
+    def _find_rule_in_settings(settings: dict, rule_id: str) -> dict:
+        for rule in settings["global_rules"]:
+            if rule["id"] == rule_id:
+                return rule
+        for rules in settings["session_rules"].values():
+            for rule in rules:
+                if rule["id"] == rule_id:
+                    return rule
+        raise ValueError("未找到该屏蔽规则，可能已被删除，请刷新页面")
 
     def _save_settings(self, settings: dict) -> None:
         self._write_settings(settings)
@@ -230,6 +313,8 @@ class WordFilterPlugin(Star):
             "case_sensitive",
             "use_ac_automaton",
             "regex_timeout_ms",
+            "normalize_enabled",
+            "strip_spaces",
         )
         if any(old_settings[key] != settings[key] for key in matcher_keys):
             self._matcher_cache.clear()
@@ -243,17 +328,30 @@ class WordFilterPlugin(Star):
         self._timed_out_patterns.clear()
 
     def _get_matcher(self, session_key: str) -> RuleMatcher:
+        self._matcher_cache_accesses += 1
         matcher = self._matcher_cache.get(session_key)
         if matcher is not None:
+            self._matcher_cache_hits += 1
             self._matcher_cache.move_to_end(session_key)
-            return matcher
+        else:
+            matcher = RuleMatcher(
+                self.settings, self.settings["session_rules"].get(session_key, [])
+            )
+            self._matcher_cache[session_key] = matcher
+            self._matcher_cache_rebuilds += 1
+            if len(self._matcher_cache) > MATCHER_CACHE_MAX_SIZE:
+                self._matcher_cache.popitem(last=False)
+                self._matcher_cache_evictions += 1
 
-        matcher = RuleMatcher(
-            self.settings, self.settings["session_rules"].get(session_key, [])
-        )
-        self._matcher_cache[session_key] = matcher
-        if len(self._matcher_cache) > 128:
-            self._matcher_cache.popitem(last=False)
+        if self._matcher_cache_accesses % MATCHER_CACHE_LOG_INTERVAL == 0:
+            hit_rate = self._matcher_cache_hits / self._matcher_cache_accesses
+            logger.debug(
+                f"匹配器缓存统计：访问 {self._matcher_cache_accesses} 次，"
+                f"命中 {self._matcher_cache_hits} 次（{hit_rate:.1%}），"
+                f"重建 {self._matcher_cache_rebuilds} 次，"
+                f"容量淘汰 {self._matcher_cache_evictions} 次，"
+                f"当前缓存 {len(self._matcher_cache)}/{MATCHER_CACHE_MAX_SIZE}。"
+            )
         return matcher
 
     @filter.llm_tool(name="add_session_blocked_word")
@@ -282,6 +380,7 @@ class WordFilterPlugin(Star):
         )
         try:
             rule_behavior = _llm_rule_behavior(behavior, mute_duration, reply)
+            self._validate_action_change(None, rule_behavior, self._supports_onebot_actions(event))
             async with self._settings_lock:
                 settings = add_session_word(self.settings, session_key, word, rule_behavior)
                 self._save_settings(settings)
@@ -308,6 +407,7 @@ class WordFilterPlugin(Star):
 
         try:
             rule_behavior = _llm_rule_behavior(behavior, mute_duration, reply)
+            self._validate_action_change(None, rule_behavior, self._supports_onebot_actions(event))
             async with self._settings_lock:
                 settings = add_global_rule(self.settings, word, "simple", rule_behavior)
                 merge_info = _format_merged_session_rules(self.settings, settings)
@@ -316,6 +416,109 @@ class WordFilterPlugin(Star):
         except ValueError as error:
             return str(error)
         return f"已添加全局屏蔽词。{behavior_info}{merge_info}"
+
+    @filter.llm_tool(name="update_session_blocked_word")
+    async def llm_update_session_word(
+        self, event: AstrMessageEvent, old_word: str, new_word: str,
+        behavior: str | None = None, mute_duration: int | None = None,
+        reply: str | None = None,
+    ) -> str:
+        """Update a simple blocked word in the current group; only group owners, group admins, and AstrBot administrators may use it.
+
+        Args:
+            old_word(string): The exact existing word or phrase in the current group.
+            new_word(string): The replacement word or phrase.
+            behavior(string): Optional replacement action. Omit to preserve the existing action.
+            mute_duration(number): Optional whole number of seconds from 1 to 2592000, only when behavior is mute or recall_mute_kick.
+            reply(string): Optional rule-specific reply text, only when behavior is reply.
+        """
+        group_id = event.get_group_id()
+        if not group_id:
+            return "当前会话不是群聊，无法修改群会话屏蔽词。"
+        if not self._can_manage_session_rules(event):
+            return "权限不足：只有群主、群管理员或 AstrBot 管理员可以管理本群屏蔽词。"
+
+        try:
+            session_key = make_group_session_key(
+                event.get_platform_name(),
+                str(event.message_obj.self_id),
+                str(group_id),
+            )
+            async with self._settings_lock:
+                rules = self.settings["session_rules"].get(session_key, [])
+                rule = _find_llm_rule(
+                    rules, old_word, "simple", self.settings["case_sensitive"]
+                )
+                updated_behavior = _updated_llm_behavior(
+                    rule, behavior, mute_duration, reply
+                )
+                current_behavior = rule.get("behavior", self.settings["behavior"])
+                next_behavior = updated_behavior or self.settings["behavior"]
+                self._validate_action_change(
+                    current_behavior, next_behavior, self._supports_onebot_actions(event)
+                )
+                settings = update_rule(
+                    self.settings, rule["id"], new_word, "simple", updated_behavior
+                )
+                self._save_settings(settings)
+                updated_rule = next(
+                    item
+                    for item in settings["session_rules"][session_key]
+                    if item["id"] == rule["id"]
+                )
+                behavior_info = _format_rule_behavior(updated_rule)
+        except ValueError as error:
+            return str(error)
+        return f"已修改本群会话屏蔽词。{behavior_info}"
+
+    @filter.llm_tool(name="update_global_blocked_rule")
+    async def llm_update_global_rule(
+        self, event: AstrMessageEvent, old_pattern: str, new_pattern: str,
+        rule_type: str = "simple", behavior: str | None = None,
+        mute_duration: int | None = None, reply: str | None = None,
+    ) -> str:
+        """Update a global simple or regex rule; only AstrBot administrators may use it.
+
+        Args:
+            old_pattern(string): The exact existing global rule content.
+            new_pattern(string): The replacement content.
+            rule_type(string): Existing rule type, simple (default) or regex.
+            behavior(string): Optional replacement action. Omit to preserve the existing action.
+            mute_duration(number): Optional whole number of seconds from 1 to 2592000, only when behavior is mute or recall_mute_kick.
+            reply(string): Optional rule-specific reply text, only when behavior is reply.
+        """
+        if not event.is_admin():
+            return "权限不足：只有 AstrBot 管理员可以修改全局屏蔽规则。"
+        if not isinstance(rule_type, str) or rule_type not in {"simple", "regex"}:
+            return "全局规则类型必须是 simple 或 regex。"
+
+        try:
+            async with self._settings_lock:
+                rule = _find_llm_rule(
+                    self.settings["global_rules"], old_pattern, rule_type,
+                    self.settings["case_sensitive"],
+                )
+                updated_behavior = _updated_llm_behavior(
+                    rule, behavior, mute_duration, reply
+                )
+                current_behavior = rule.get("behavior", self.settings["behavior"])
+                next_behavior = updated_behavior or self.settings["behavior"]
+                self._validate_action_change(
+                    current_behavior, next_behavior, self._supports_onebot_actions(event)
+                )
+                settings = update_rule(
+                    self.settings, rule["id"], new_pattern, rule_type,
+                    updated_behavior,
+                )
+                merge_info = _format_merged_session_rules(self.settings, settings)
+                self._save_settings(settings)
+                updated_rule = next(
+                    item for item in settings["global_rules"] if item["id"] == rule["id"]
+                )
+                behavior_info = _format_rule_behavior(updated_rule)
+        except ValueError as error:
+            return str(error)
+        return f"已修改全局屏蔽规则。{behavior_info}{merge_info}"
 
     async def _call_group_action(self, event, action: str, **params) -> None:
         bot = getattr(event, "bot", None)
@@ -339,9 +542,69 @@ class WordFilterPlugin(Star):
                 if retcode != 0:
                     raise RuntimeError(str(result.get("message", f"retcode={retcode}")))
 
-    async def _execute_behavior_actions(
-        self, event, mode: str, mute_duration: int | None = None
+    def _clear_split_buffer(self, session_key: str, sender_id: object) -> None:
+        buffers = getattr(self, "_split_buffers", None)
+        if buffers is not None and sender_id is not None:
+            buffers.pop((session_key, str(sender_id)), None)
+
+    def _prune_split_buffers(self, now: float, window_seconds: float) -> None:
+        buffers = getattr(self, "_split_buffers", None)
+        if buffers is None:
+            self._split_buffers = buffers = OrderedDict()
+        for key in list(islice(buffers, 64)):
+            entries = buffers.pop(key)
+            while entries and now - entries[0]["timestamp"] > window_seconds:
+                entries.popleft()
+            if entries:
+                buffers[key] = entries
+
+    async def _execute_split_match_actions(
+        self, event, rule: dict, entries: list[dict]
     ) -> None:
+        platform_name = str(event.get_platform_name())
+        if not self._supports_onebot_actions(event):
+            if platform_name not in self._reported_unsupported_actions:
+                logger.warning(
+                    f"平台 {platform_name} 不支持撤回、禁言或踢出操作，已跳过对应屏蔽行为"
+                )
+                self._reported_unsupported_actions.add(platform_name)
+            return
+
+        failure_key = (platform_name, "split_delete_msg")
+        had_failure = False
+        for entry in entries:
+            message_id = entry["message_id"]
+            if message_id is None or message_id == "":
+                continue
+            try:
+                await self._call_group_action(event, "delete_msg", message_id=message_id)
+            except Exception as error:
+                had_failure = True
+                if failure_key not in self._reported_action_failures:
+                    self._reported_action_failures.add(failure_key)
+                    logger.warning(
+                        f"拆条命中后撤回消息失败（{platform_name}）：{str(error)[:300]}"
+                    )
+        if not had_failure:
+            self._reported_action_failures.discard(failure_key)
+
+        behavior = rule.get("behavior", {})
+        mode = behavior.get("mode", self.settings["behavior"]["mode"])
+        mute_duration = behavior.get(
+            "mute_duration", self.settings["behavior"]["mute_duration"]
+        )
+        if mode == "mute":
+            await self._execute_behavior_actions(event, "mute", mute_duration)
+        elif mode == "kick":
+            await self._execute_behavior_actions(event, "kick", mute_duration)
+        elif mode == "recall_mute_kick":
+            await self._execute_behavior_actions(event, mode, mute_duration, skip_recall=True)
+
+    async def _execute_behavior_actions(
+        self, event, mode: str, mute_duration: int | None = None, *, skip_recall: bool = False
+    ) -> None:
+        if mode in ONEBOT_ACTION_MODES and not self._supports_onebot_actions(event):
+            raise ValueError("撤回、禁言和踢出仅支持 aiocqhttp 平台")
         group_id = event.get_group_id()
         user_id = event.get_sender_id()
         message_id = getattr(event.message_obj, "message_id", None)
@@ -384,11 +647,16 @@ class WordFilterPlugin(Star):
 
         platform_name = str(event.get_platform_name())
         for label, action, params in actions:
+            if skip_recall and action == "delete_msg":
+                continue
             failure_key = (platform_name, action)
             try:
                 if any(value is None or value == "" for value in params.values()):
                     raise RuntimeError("缺少执行操作所需的群、用户或消息标识")
-                await self._call_group_action(event, action, **params)
+                if action == "set_group_ban" and self.settings["mute_policy"]["enabled"]:
+                    await self._execute_counted_mute(event, params, mode == "recall_mute_kick")
+                else:
+                    await self._call_group_action(event, action, **params)
             except Exception as error:
                 if failure_key not in self._reported_action_failures:
                     self._reported_action_failures.add(failure_key)
@@ -397,6 +665,36 @@ class WordFilterPlugin(Star):
                     )
             else:
                 self._reported_action_failures.discard(failure_key)
+
+    async def _execute_counted_mute(self, event, params: dict, already_kicking: bool) -> None:
+        async with self._mute_lock:
+            policy = self.settings["mute_policy"]
+            if not policy["enabled"]:
+                await self._call_group_action(event, "set_group_ban", **params)
+                return
+            if self._mute_history is None:
+                self._mute_history = MuteHistory(self.database_path)
+            session = make_group_session_key(
+                str(event.get_platform_name()), str(event.message_obj.self_id), str(params["group_id"])
+            )
+            user_id = str(params["user_id"])
+            next_count = self._mute_history.count(session, user_id) + 1
+            for tier in policy["tiers"]:
+                if tier["count"] > next_count:
+                    break
+                params["duration"] = tier["duration"]
+            await self._call_group_action(event, "set_group_ban", **params)
+            now = time()
+            try:
+                self._mute_history.record(session, user_id, now)
+            except (OSError, sqlite3.Error) as error:
+                raise RuntimeError(f"禁言已成功，但计数保存失败：{error}") from error
+            if policy["kick_count"] and not already_kicking:
+                count = next_count
+                if policy["kick_days"]:
+                    count = self._mute_history.count(session, user_id, now - policy["kick_days"] * 86400)
+                if count >= policy["kick_count"]:
+                    await self._execute_behavior_actions(event, "kick")
 
     @staticmethod
     def _can_manage_session_rules(event: AstrMessageEvent) -> bool:
@@ -447,6 +745,10 @@ class WordFilterPlugin(Star):
                     if action == "添加"
                     else (parts[2].strip(), None)
                 )
+                if action == "添加":
+                    self._validate_action_change(
+                        None, rule_behavior, self._supports_onebot_actions(event)
+                    )
                 async with self._settings_lock:
                     settings = (
                         add_session_word(
@@ -495,6 +797,10 @@ class WordFilterPlugin(Star):
                     _parse_rule_command_options(parts[2])
                     if action == "添加"
                     else (parts[2].strip(), None)
+                )
+            if action == "添加":
+                self._validate_action_change(
+                    None, rule_behavior, self._supports_onebot_actions(event)
                 )
             async with self._settings_lock:
                 settings = (
@@ -546,8 +852,16 @@ class WordFilterPlugin(Star):
             return error_response("请提供规则 ID 和行为配置", status_code=400)
         try:
             async with self._settings_lock:
+                rule_id = payload.get("id")
+                current_rule = self._find_rule_in_settings(self.settings, rule_id)
                 settings = set_rule_behavior(
-                    self.settings, payload.get("id"), payload["behavior"]
+                    self.settings, rule_id, payload["behavior"]
+                )
+                updated_rule = self._find_rule_in_settings(settings, rule_id)
+                self._validate_action_change(
+                    current_rule.get("behavior", self.settings["behavior"]),
+                    updated_rule.get("behavior", settings["behavior"]),
+                    self._supports_onebot_actions(),
                 )
                 self._save_settings(settings)
         except ValueError as error:
@@ -584,6 +898,12 @@ class WordFilterPlugin(Star):
                     merge_info = ""
                 if behavior is None:
                     settings = set_rule_behavior(settings, added_rule["id"], None)
+                    added_rule = self._find_rule_in_settings(settings, added_rule["id"])
+                self._validate_action_change(
+                    None,
+                    added_rule.get("behavior"),
+                    self._supports_onebot_actions(),
+                )
                 self._save_settings(settings)
         except ValueError as error:
             return error_response(str(error), status_code=400)
@@ -598,9 +918,17 @@ class WordFilterPlugin(Star):
             return error_response("请提供规则 ID、类型、内容和行为配置", status_code=400)
         try:
             async with self._settings_lock:
+                rule_id = payload.get("id")
+                current_rule = self._find_rule_in_settings(self.settings, rule_id)
                 settings = update_rule(
-                    self.settings, payload.get("id"), payload.get("pattern"),
+                    self.settings, rule_id, payload.get("pattern"),
                     payload.get("type"), payload["behavior"],
+                )
+                updated_rule = self._find_rule_in_settings(settings, rule_id)
+                self._validate_action_change(
+                    current_rule.get("behavior", self.settings["behavior"]),
+                    updated_rule.get("behavior", settings["behavior"]),
+                    self._supports_onebot_actions(),
                 )
                 merge_info = _format_merged_session_rules(self.settings, settings)
                 self._save_settings(settings)
@@ -638,10 +966,38 @@ class WordFilterPlugin(Star):
                         "regex_timeout_ms": payload.get(
                             "regex_timeout_ms", self.settings["regex_timeout_ms"]
                         ),
+                        "normalize_enabled": payload.get(
+                            "normalize_enabled", self.settings["normalize_enabled"]
+                        ),
+                        "strip_spaces": payload.get(
+                            "strip_spaces", self.settings["strip_spaces"]
+                        ),
+                        "split_guard_enabled": payload.get(
+                            "split_guard_enabled", self.settings["split_guard_enabled"]
+                        ),
+                        "split_window_seconds": payload.get(
+                            "split_window_seconds", self.settings["split_window_seconds"]
+                        ),
+                        "split_max_items": payload.get(
+                            "split_max_items", self.settings["split_max_items"]
+                        ),
+                        "whitelist_groups": payload.get(
+                            "whitelist_groups", self.settings["whitelist_groups"]
+                        ),
+                        "whitelist_users": payload.get(
+                            "whitelist_users", self.settings["whitelist_users"]
+                        ),
+                        "mute_policy": payload.get(
+                            "mute_policy", self.settings["mute_policy"]
+                        ),
                         "behavior": payload.get(
                             "behavior", self.settings["behavior"]
                         ),
                     },
+                )
+                self._validate_action_change(
+                    self.settings["behavior"], settings["behavior"],
+                    self._supports_onebot_actions(),
                 )
                 self._save_settings(settings)
         except ValueError as error:
@@ -651,19 +1007,34 @@ class WordFilterPlugin(Star):
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=sys.maxsize)
     async def filter_blocked_words(self, event: AstrMessageEvent):
+        platform_name = self._event_platform_name(event)
+        self._seen_platforms.add(platform_name)
         group_id = event.get_group_id()
         if not group_id:
             return
 
         session_key = make_group_session_key(
-            event.get_platform_name(),
+            platform_name,
             str(event.message_obj.self_id),
             str(group_id),
+        )
+        get_sender_id = getattr(event, "get_sender_id", None)
+        sender_id = get_sender_id() if callable(get_sender_id) else None
+        if (
+            str(group_id) in self.settings["whitelist_groups"]
+            or (sender_id is not None and str(sender_id) in self.settings["whitelist_users"])
+        ):
+            self._clear_split_buffer(session_key, sender_id)
+            return
+        is_self_message = (
+            sender_id is not None
+            and str(sender_id) == str(event.message_obj.self_id)
         )
         command_result = await self._process_group_command(
             event, event.message_str or "", session_key
         )
         if command_result is not None and command_result.succeeded:
+            self._clear_split_buffer(session_key, sender_id)
             event.stop_event()
             yield event.plain_result(command_result.reply)
             return
@@ -675,6 +1046,7 @@ class WordFilterPlugin(Star):
                 self._timed_out_patterns.add(pattern)
 
         if result.matched_rule is not None:
+            self._clear_split_buffer(session_key, sender_id)
             scope = (
                 "全局"
                 if result.matched_rule in self.settings["global_rules"]
@@ -694,9 +1066,88 @@ class WordFilterPlugin(Star):
                     rule_behavior.get("reply", self.settings["behavior"]["reply"])
                 )
             elif mode != "silent":
-                await self._execute_behavior_actions(event, mode, mute_duration)
+                if mode in ONEBOT_ACTION_MODES and not self._supports_onebot_actions(event):
+                    if platform_name not in self._reported_unsupported_actions:
+                        logger.warning(
+                            f"平台 {platform_name} 不支持撤回、禁言或踢出操作，已跳过对应屏蔽行为"
+                        )
+                        self._reported_unsupported_actions.add(platform_name)
+                else:
+                    await self._execute_behavior_actions(event, mode, mute_duration)
             return
+
+        if (
+            self.settings["split_guard_enabled"]
+            and sender_id is not None
+            and not is_self_message
+        ):
+            now = monotonic()
+            window_seconds = self.settings["split_window_seconds"]
+            self._prune_split_buffers(now, window_seconds)
+            buffer_key = (session_key, str(sender_id))
+            buffers = self._split_buffers
+            entries = buffers.pop(buffer_key, deque())
+            while entries and now - entries[0]["timestamp"] > window_seconds:
+                entries.popleft()
+            text = event.message_str or ""
+            normalized_text = (
+                normalize_text(text, self.settings["strip_spaces"])
+                if self.settings["normalize_enabled"] else text
+            )[:1000]
+            entries.append(
+                {
+                    "text": normalized_text,
+                    "message_id": getattr(event.message_obj, "message_id", None),
+                    "timestamp": now,
+                }
+            )
+            while len(entries) > self.settings["split_max_items"]:
+                entries.popleft()
+            buffers[buffer_key] = entries
+            buffers.move_to_end(buffer_key)
+            if len(buffers) > 10_000:
+                buffers.popitem(last=False)
+
+            if len(entries) >= 2:
+                joined_parts = []
+                boundaries = []
+                total_length = 0
+                for index, entry in enumerate(entries):
+                    remaining = 1000 - total_length
+                    part = entry["text"][:remaining]
+                    joined_parts.append(part)
+                    total_length += len(part)
+                    if index < len(entries) - 1 and len(part) == len(entry["text"]):
+                        boundaries.append(total_length)
+                    if len(part) < len(entry["text"]):
+                        break
+                joined = "".join(joined_parts)
+                cross_rule = self._get_matcher(session_key).find_cross_match(
+                    joined, boundaries
+                )
+                if cross_rule is not None:
+                    matched_entries = list(entries)
+                    buffers.pop(buffer_key, None)
+                    logger.info(
+                        f"已拦截跨消息命中简单屏蔽规则「{cross_rule['pattern']}」的消息"
+                    )
+                    event.stop_event()
+                    await self._execute_split_match_actions(
+                        event, cross_rule, matched_entries
+                    )
+                    behavior = cross_rule.get("behavior", {})
+                    mode = behavior.get("mode", self.settings["behavior"]["mode"])
+                    if mode == "reply":
+                        yield event.plain_result(
+                            behavior.get("reply", self.settings["behavior"]["reply"])
+                        )
+                    return
 
         if command_result is not None:
             event.stop_event()
             yield event.plain_result(command_result.reply)
+
+    async def terminate(self) -> None:
+        if self._mute_history is not None:
+            self._mute_history.close()
+            self._mute_history = None

@@ -29,9 +29,11 @@ const actions = (row) => row.children[0].children[1].children;
 const editor = (row) => row.children[1];
 const control = (label) => label.children[1];
 const behaviorControl = (behavior, index) => control(behavior.children[index]);
+let setupSequence = 0;
 
-async function setup(count = 11) {
-  const ids = ["status", "behavior", "mute-duration-field", "use-ac", "case-sensitive", "regex-timeout", "reply", "mute-duration", "save", "get-source", "session-select", "session-platform", "session-bot", "session-group", "global-add-type"];
+async function setup(count = 11, supportsActions = true) {
+  const ids = ["status", "behavior", "mute-duration-field", "action-platform-status", "use-ac", "case-sensitive", "normalize-enabled", "strip-spaces", "split-guard-enabled", "split-window-seconds", "split-max-items", "whitelist-groups", "whitelist-users", "regex-timeout", "reply", "mute-duration", "save", "get-source", "session-select", "session-platform", "session-bot", "session-group", "global-add-type"];
+  ids.push("mute-policy-enabled", "mute-tiers", "mute-kick-count", "mute-kick-days");
   for (const scope of ["global", "session"]) {
     for (const suffix of ["rules", "add-form", "add", "add-pattern", "add-status", "add-behavior", "prev", "next", "page", "list-status"]) ids.push(`${scope}-${suffix}`);
   }
@@ -50,6 +52,13 @@ async function setup(count = 11) {
     session_rules: count ? { [sessionKey]: Array.from({ length: count }, (_, i) => ({ id: `s${i}`, type: "simple", pattern: `session-${i}`, behavior: { mode: "silent" } })) } : {},
     use_ac_automaton: false,
     case_sensitive: false,
+    normalize_enabled: true,
+    strip_spaces: false,
+    split_guard_enabled: false,
+    split_window_seconds: 2,
+    split_max_items: 5,
+    whitelist_groups: ["allow-group"],
+    whitelist_users: ["allow-user"],
     regex_timeout_ms: 50,
     behavior: { mode: "silent", reply: "全局提示", mute_duration: 600 },
   };
@@ -67,7 +76,7 @@ async function setup(count = 11) {
   global.window = {
     AstrBotPluginView: {
       ready: async () => {},
-      apiGet: async () => clone(settings),
+      apiGet: async () => ({ ...clone(settings), supports_onebot_actions: supportsActions }),
       apiPost: async (route, payload) => {
         calls.push({ route, payload: clone(payload) });
         if (rejectNext) { rejectNext = false; throw new Error("规则操作失败"); }
@@ -100,7 +109,7 @@ async function setup(count = 11) {
     },
   };
   const source = await fs.readFile(path.join(__dirname, "..", "views", "settings", "app.js"), "utf8");
-  await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}#${count}`);
+  await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}#${count}-${setupSequence++}`);
   return { elements, settings, sessionKey, calls, failNext: () => { rejectNext = true; } };
 }
 
@@ -227,6 +236,64 @@ test("create, paginate, edit and delete rules without losing unrelated drafts", 
   assert.match(e["global-page"].textContent, /第 2 \/ 2 页 · 共 11 条/);
 });
 
+test("normalization and split-detection options load and save", async () => {
+  const { elements: e, calls } = await setup(0);
+  assert.equal(e["normalize-enabled"].checked, true);
+  assert.equal(e["strip-spaces"].checked, false);
+  assert.equal(e["split-guard-enabled"].checked, false);
+  assert.equal(e["split-window-seconds"].value, 2);
+  assert.equal(e["split-max-items"].value, 5);
+  e["normalize-enabled"].checked = false;
+  e["strip-spaces"].checked = true;
+  e["split-guard-enabled"].checked = true;
+  e["split-window-seconds"].value = "3.5";
+  e["split-max-items"].value = "8";
+  assert.equal(e["whitelist-groups"].value, "allow-group");
+  assert.equal(e["whitelist-users"].value, "allow-user");
+  e["whitelist-groups"].value = "group-a\ngroup-b, group-c";
+  e["whitelist-users"].value = "user-a，user-b";
+  await e.save.dispatch("click");
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(calls.at(-1).payload).filter(([key]) =>
+      ["normalize_enabled", "strip_spaces", "split_guard_enabled", "split_window_seconds", "split_max_items", "whitelist_groups", "whitelist_users"].includes(key))),
+    {
+      normalize_enabled: false,
+      strip_spaces: true,
+      split_guard_enabled: true,
+      split_window_seconds: 3.5,
+      split_max_items: 8,
+      whitelist_groups: ["group-a", "group-b", "group-c"],
+      whitelist_users: ["user-a", "user-b"],
+    },
+  );
+});
+
+test("mute policy loads, saves tiers and rejects malformed rows", async () => {
+  const { elements: e, calls } = await setup(0);
+  assert.equal(e["mute-policy-enabled"].checked, false);
+  assert.equal(e["mute-kick-count"].value, 0);
+  e["mute-policy-enabled"].checked = true;
+  e["mute-tiers"].value = "2:1200\n3：3600";
+  e["mute-kick-count"].value = "4";
+  e["mute-kick-days"].value = "7";
+  await e.save.dispatch("click");
+  assert.deepEqual(calls.at(-1).payload.mute_policy, {
+    enabled: true, tiers: [{ count: 2, duration: 1200 }, { count: 3, duration: 3600 }],
+    kick_count: 4, kick_days: 7,
+  });
+  const count = calls.length;
+  e["mute-tiers"].value = "bad";
+  await e.save.dispatch("click");
+  assert.equal(calls.length, count);
+  assert.match(e.status.textContent, /阶梯格式/);
+  assert.equal(e.save.disabled, false);
+  e["mute-tiers"].value = "";
+  e["mute-kick-count"].value = "";
+  await e.save.dispatch("click");
+  assert.equal(calls.length, count);
+  assert.match(e.status.textContent, /踢出次数必须/);
+});
+
 test("empty lists and first additions use silent behavior and valid pagination", async () => {
   const { elements: e, calls } = await setup(0);
   assert.equal(e["global-rules"].children[0].textContent, "暂无全局规则");
@@ -247,6 +314,27 @@ test("empty lists and first additions use silent behavior and valid pagination",
   assert.deepEqual(calls.at(-1).payload.behavior, { mode: "silent" });
   assert.equal(info(e["session-rules"].children[0]).children[1].textContent, "群词");
   assert.match(e["session-page"].textContent, /共 1 条/);
+});
+
+test("hides OneBot action options when aiocqhttp is not detected", async () => {
+  const { elements: e } = await setup(1, false);
+  assert.match(e["action-platform-status"].textContent, /尚未检测到 aiocqhttp/);
+  const behaviorMode = behaviorControl(e["global-add-behavior"].children[0], 0);
+  assert.equal(e["global-add-behavior"].children[0].children[2].hidden, true);
+  assert.equal(e["session-add-behavior"].children[0].children[2].hidden, true);
+  for (const option of behaviorMode.children) {
+    if (["recall", "mute", "kick", "recall_mute_kick"].includes(option.value)) {
+      assert.equal(option.hidden, true);
+    }
+  }
+  const rule = e["global-rules"].children[0];
+  await actions(rule)[0].dispatch("click");
+  const editBehavior = editor(rule).children[2];
+  for (const option of control(editBehavior.children[0]).children) {
+    if (["recall", "mute", "kick", "recall_mute_kick"].includes(option.value)) {
+      assert.equal(option.hidden, true);
+    }
+  }
 });
 
 test("settings page contains the controls referenced by the script", async () => {

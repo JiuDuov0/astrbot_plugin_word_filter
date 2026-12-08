@@ -4,6 +4,8 @@ from unittest.mock import Mock, patch
 
 from word_filter import (
     RuleMatcher,
+    find_cross_match,
+    normalize_text,
     add_global_rule,
     add_global_word,
     add_session_word,
@@ -29,6 +31,115 @@ class RuleMatcherTests(unittest.TestCase):
                 }
             )
         )
+
+    def test_text_normalization_removes_formats_and_converts_fullwidth_ascii(self):
+        self.assertEqual(normalize_text(None), "")
+        self.assertEqual(
+            normalize_text("ＡＢＣ\u3000x\u200b\u200c\u200d\u2060\ufeff\u00ad\u180e"),
+            "ABC x",
+        )
+        self.assertEqual(normalize_text("A B\tC\n\u3000D", strip_spaces=True), "ABCD")
+
+    def test_simple_rule_and_message_are_normalized(self):
+        matcher = self.make_matcher([{"type": "simple", "pattern": " ＡＢＣ "}])
+        self.assertEqual(matcher.find_match("xA\u200bBCy").matched_rule["pattern"], "ABC")
+        stripped = RuleMatcher(normalize_settings({
+            "strip_spaces": True,
+            "global_rules": [{"type": "simple", "pattern": "A B"}],
+        }))
+        self.assertIsNotNone(stripped.find_match("A\tB").matched_rule)
+
+    def test_regex_uses_original_text_when_stripping_spaces(self):
+        matcher = RuleMatcher(normalize_settings({
+            "strip_spaces": True,
+            "global_rules": [{"type": "regex", "pattern": r"A\s+B"}],
+        }))
+        self.assertIsNotNone(matcher.find_match("A B").matched_rule)
+
+    def test_disabling_normalization_preserves_original_simple_text(self):
+        matcher = RuleMatcher(normalize_settings({
+            "normalize_enabled": False,
+            "global_rules": [{"type": "simple", "pattern": "ABC"}],
+        }))
+        self.assertIsNone(matcher.find_match("ＡＢＣ").matched_rule)
+
+    def test_normalization_conflicts_are_explained(self):
+        with self.assertRaisesRegex(ValueError, "归一化后与已有全局/本群规则重复"):
+            normalize_settings({
+                "global_rules": [{"type": "simple", "pattern": "敏感词"}],
+                "session_rules": {"group": [{"type": "simple", "pattern": "敏\u200b感词"}]},
+            })
+
+    def test_whitelist_settings_validate_and_deduplicate_ids(self):
+        settings = normalize_settings({
+            "whitelist_groups": [" group-1 ", "group-1", "group-2"],
+            "whitelist_users": ["user-1"],
+        })
+        self.assertEqual(settings["whitelist_groups"], ["group-1", "group-2"])
+        self.assertEqual(settings["whitelist_users"], ["user-1"])
+        for config in (
+            {"whitelist_groups": "group-1"},
+            {"whitelist_users": [""]},
+            {"whitelist_users": [1]},
+            {"whitelist_groups": ["x" * 257]},
+        ):
+            with self.subTest(config=config):
+                with self.assertRaises(ValueError):
+                    normalize_settings(config)
+
+    def test_split_settings_validate_types_and_ranges(self):
+        self.assertEqual(normalize_settings({})["split_window_seconds"], 2.0)
+        for config in (
+            {"normalize_enabled": 1}, {"strip_spaces": 1}, {"split_guard_enabled": 1},
+            {"split_window_seconds": True}, {"split_window_seconds": 0.49},
+            {"split_window_seconds": 10.1}, {"split_max_items": True},
+            {"split_max_items": 1}, {"split_max_items": 11},
+        ):
+            with self.subTest(config=config):
+                with self.assertRaises(ValueError):
+                    normalize_settings(config)
+
+    def test_cross_match_requires_a_real_message_boundary_and_ignores_regex(self):
+        simple = {"type": "simple", "pattern": "敏感词"}
+        regex_rule = {"type": "regex", "pattern": "敏感词"}
+        self.assertIsNone(find_cross_match([simple], "敏感词", [3], True))
+        self.assertEqual(find_cross_match([simple], "敏感词", [1, 3], True), simple)
+        self.assertIsNone(find_cross_match([regex_rule], "敏感词", [1], True))
+        self.assertEqual(
+            find_cross_match([{"type": "simple", "pattern": "STRASSE"}], "straSSe", [3], False)["pattern"],
+            "STRASSE",
+        )
+
+    def test_cached_cross_matcher_preserves_rule_priority_and_casefold_boundaries(self):
+        settings = normalize_settings({
+            "global_rules": [
+                {"id": "suffix", "type": "simple", "pattern": "b"},
+                {"id": "longer", "type": "simple", "pattern": "ab"},
+                {"id": "later", "type": "simple", "pattern": "cd"},
+                {"id": "regex", "type": "regex", "pattern": "ab"},
+            ],
+        })
+        matcher = RuleMatcher(settings)
+        self.assertEqual(matcher.find_cross_match("ab", [1])["id"], "longer")
+        self.assertIsNone(matcher.find_cross_match("ab", [2]))
+        cross_automaton = matcher._cross_automaton
+        self.assertEqual(matcher.find_cross_match("abcd", [1, 3])["id"], "longer")
+        self.assertIs(matcher._cross_automaton, cross_automaton)
+
+        priority_settings = normalize_settings({
+            "global_rules": [
+                {"id": "later-position", "type": "simple", "pattern": "cd"},
+                {"id": "earlier-position", "type": "simple", "pattern": "ab"},
+            ],
+        })
+        priority_matcher = RuleMatcher(priority_settings)
+        self.assertEqual(priority_matcher.find_cross_match("abcd", [1, 3])["id"], "later-position")
+
+        casefold_settings = normalize_settings({
+            "global_rules": [{"id": "casefold", "type": "simple", "pattern": "SSE"}],
+        })
+        casefold_matcher = RuleMatcher(casefold_settings)
+        self.assertEqual(casefold_matcher.find_cross_match("Straße", [5])["id"], "casefold")
 
     def test_simple_rule_matches_a_substring(self):
         matcher = self.make_matcher([{"type": "simple", "pattern": "广告"}])

@@ -81,10 +81,21 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.settings = self.module.normalize_settings({"behavior": {"mode": "kick"}})
         self.plugin._settings_lock = asyncio.Lock()
         self.plugin._matcher_cache = OrderedDict()
+        self.plugin._matcher_cache_accesses = 0
+        self.plugin._matcher_cache_hits = 0
+        self.plugin._matcher_cache_rebuilds = 0
+        self.plugin._matcher_cache_evictions = 0
         self.plugin._timed_out_patterns = set()
         self.plugin._reported_action_failures = set()
+        self.plugin._reported_unsupported_actions = set()
+        self.plugin._seen_platforms = {"aiocqhttp"}
         self.plugin._write_settings = Mock()
         self.session = self.module.make_group_session_key("aiocqhttp", "bot", "group")
+
+    def use_test_database(self, directory):
+        self.plugin.database_path = Path(directory) / "data.sqlite3"
+        self.module.SettingsStore(self.plugin.database_path).initialize(Path(directory) / "rules.json")
+        self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
 
     async def test_first_start_creates_default_settings_and_reloads_rules(self):
         context = types.SimpleNamespace(register_web_api=Mock())
@@ -92,7 +103,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(self.module, "get_astrbot_plugin_data_path", return_value=directory):
                 plugin = self.module.WordFilterPlugin(context)
                 self.assertEqual(plugin.settings, self.module.normalize_settings({}))
-                self.assertTrue(plugin.rules_path.is_file())
+                self.assertTrue(plugin.database_path.is_file())
                 self.assertEqual(context.register_web_api.call_count, 7)
                 self.assertFalse(plugin.settings["use_ac_automaton"])
                 self.assertIn(f"/{self.module.PLUGIN_NAME}/rules/add", [call.args[0] for call in context.register_web_api.call_args_list])
@@ -197,8 +208,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def test_llm_requested_behavior_is_persisted_and_executed(self):
         other = self.plugin._get_matcher("other")
         with tempfile.TemporaryDirectory() as directory:
-            self.plugin.rules_path = Path(directory) / "rules.json"
-            self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
+            self.use_test_database(directory)
             result = await self.plugin.llm_add_session_word(
                 FakeEvent("owner"), "blocked", behavior="mute", mute_duration=2592000,
             )
@@ -249,6 +259,34 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(self.plugin.settings, before)
                     self.plugin._write_settings.assert_not_called()
 
+    async def test_non_aiocqhttp_llm_tools_cannot_add_or_change_action_behaviors(self):
+        telegram_session = self.module.make_group_session_key("telegram", "bot", "group")
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"id": "global", "type": "simple", "pattern": "old-global"}],
+            "session_rules": {
+                telegram_session: [{"id": "local", "type": "simple", "pattern": "old-local"}],
+            },
+        })
+        event = FakeEvent("owner")
+        event.get_platform_name = lambda: "telegram"
+        before = self.plugin.settings
+        self.assertIn("仅支持 aiocqhttp", await self.plugin.llm_add_session_word(
+            event, "local-new", behavior="mute", mute_duration=60,
+        ))
+        admin_event = FakeEvent(admin=True)
+        admin_event.get_platform_name = lambda: "telegram"
+        self.assertIn("仅支持 aiocqhttp", await self.plugin.llm_add_global_word(
+            admin_event, "global-new", behavior="kick",
+        ))
+        self.assertIn("仅支持 aiocqhttp", await self.plugin.llm_update_session_word(
+            event, "old-local", "new-local", behavior="mute", mute_duration=60,
+        ))
+        self.assertIn("仅支持 aiocqhttp", await self.plugin.llm_update_global_rule(
+            admin_event, "old-global", "new-global", behavior="kick",
+        ))
+        self.assertIs(self.plugin.settings, before)
+        self.plugin._write_settings.assert_not_called()
+
     async def test_llm_punishment_parameters_do_not_bypass_permissions(self):
         self.assertIn("权限不足", await self.plugin.llm_add_session_word(
             FakeEvent("member"), "blocked", behavior="kick", mute_duration=60,
@@ -260,6 +298,144 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             FakeEvent("owner"), "blocked", behavior="mute", mute_duration=60,
         ))
         self.plugin._write_settings.assert_not_called()
+
+    async def test_llm_rule_updates_enforce_scope_permissions_and_exact_targets(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [
+                {"id": "global-regex", "type": "regex", "pattern": "old-global"},
+                {"id": "global-pattern", "type": "regex", "pattern": r"old\\d+"},
+            ],
+            "session_rules": {
+                self.session: [{"id": "session", "type": "simple", "pattern": "old-local", "behavior": {"mode": "kick"}}],
+                "other-group": [{"id": "other", "type": "simple", "pattern": "old-local"}],
+            },
+        })
+        before = self.plugin.settings
+        self.assertIn("权限不足", await self.plugin.llm_update_session_word(
+            FakeEvent("member"), "old-local", "new-local",
+        ))
+        self.assertIn("不是群聊", await self.plugin.llm_update_session_word(
+            FakeEvent("owner", group=""), "old-local", "new-local",
+        ))
+        self.assertIn("权限不足", await self.plugin.llm_update_global_rule(
+            FakeEvent("owner"), "old-global", "new-global",
+        ))
+        self.assertIn("未找到", await self.plugin.llm_update_session_word(
+            FakeEvent("owner", group="another-group"), "old-local", "new-local",
+        ))
+        self.assertIs(self.plugin.settings, before)
+        self.plugin._write_settings.assert_not_called()
+
+        result = await self.plugin.llm_update_session_word(
+            FakeEvent("owner"), "old-local", "new-local",
+        )
+        self.assertIn("已修改", result)
+        self.assertEqual(self.plugin.settings["session_rules"][self.session][0], {
+            "id": "session", "type": "simple", "pattern": "new-local", "behavior": {"mode": "kick"},
+        })
+        self.assertEqual(self.plugin.settings["session_rules"]["other-group"][0]["pattern"], "old-local")
+
+        result = await self.plugin.llm_update_global_rule(
+            FakeEvent(admin=True), r"old\\d+", r"new\\d+", rule_type="regex",
+        )
+        self.assertIn("已修改", result)
+        self.assertEqual(self.plugin.settings["global_rules"][1]["pattern"], r"new\\d+")
+
+    async def test_llm_global_rule_update_merges_group_duplicates_and_preserves_id(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"id": "global", "type": "simple", "pattern": "old"}],
+            "session_rules": {
+                self.session: [{"id": "local", "type": "simple", "pattern": "new", "behavior": {"mode": "kick"}}],
+                "other-group": [{"id": "other", "type": "simple", "pattern": "new"}],
+            },
+        })
+        result = await self.plugin.llm_update_global_rule(
+            FakeEvent(admin=True), "old", "new", behavior="mute", mute_duration=60,
+        )
+        self.assertIn("已合并 2 条", result)
+        self.assertEqual(self.plugin.settings["session_rules"], {})
+        self.assertEqual(self.plugin.settings["global_rules"][0], {
+            "id": "global", "type": "simple", "pattern": "new",
+            "behavior": {"mode": "mute", "mute_duration": 60},
+        })
+
+    async def test_llm_rule_update_rejects_bad_behavior_and_type_without_saving(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"id": "global", "type": "simple", "pattern": "old"}],
+            "session_rules": {self.session: [{"id": "local", "type": "simple", "pattern": "old-session"}]},
+        })
+        before = self.plugin.settings
+        for result, message in [
+            (
+                await self.plugin.llm_update_session_word(
+                    FakeEvent("owner"), "old-session", "new", reply="text"
+                ),
+                "请指定行为",
+            ),
+            (
+                await self.plugin.llm_update_global_rule(
+                    FakeEvent(admin=True), "old", "new", rule_type="unknown"
+                ),
+                "类型",
+            ),
+            (
+                await self.plugin.llm_update_global_rule(
+                    FakeEvent(admin=True), "old", "new", rule_type=[]
+                ),
+                "类型",
+            ),
+            (
+                await self.plugin.llm_update_global_rule(
+                    FakeEvent(admin=True), "old", "new", behavior="invalid"
+                ),
+                "不支持的行为",
+            ),
+        ]:
+            self.assertIn(message, result)
+            self.assertIs(self.plugin.settings, before)
+        self.plugin._write_settings.assert_not_called()
+
+    async def test_non_aiocqhttp_commands_cannot_add_onebot_actions(self):
+        telegram_session = self.module.make_group_session_key("telegram", "bot", "group")
+        event = FakeEvent("owner", admin=True)
+        event.get_platform_name = lambda: "telegram"
+        before = self.plugin.settings
+        session_result = await self.plugin._process_group_command(
+            event, "/屏蔽词 添加 local --行为 禁言 --秒 60", telegram_session
+        )
+        global_result = await self.plugin._process_group_command(
+            event, "/全局屏蔽词 添加 global --行为 踢出", telegram_session
+        )
+        self.assertFalse(session_result.succeeded)
+        self.assertFalse(global_result.succeeded)
+        self.assertIn("仅支持 aiocqhttp", session_result.reply)
+        self.assertIn("仅支持 aiocqhttp", global_result.reply)
+        self.assertIs(self.plugin.settings, before)
+        self.plugin._write_settings.assert_not_called()
+
+    async def test_non_aiocqhttp_filter_skips_onebot_actions(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "behavior": {"mode": "kick", "mute_duration": 300},
+            "global_rules": [{
+                "type": "simple", "pattern": "blocked",
+                "behavior": {"mode": "mute", "mute_duration": 60},
+            }],
+        })
+        previous_settings = self.plugin.settings
+        self.plugin._execute_behavior_actions = AsyncMock()
+        event = FakeEvent("member")
+        event.get_platform_name = lambda: "telegram"
+        event.message_str = "blocked"
+        self.assertEqual([item async for item in self.plugin.filter_blocked_words(event)], [])
+        event.stop_event.assert_called_once()
+        self.plugin._execute_behavior_actions.assert_not_awaited()
+        self.assertEqual(self.plugin.settings, previous_settings)
+        self.assertEqual(self.plugin.settings["global_rules"][0]["behavior"], {
+            "mode": "mute", "mute_duration": 60,
+        })
+        self.assertEqual(self.plugin.settings["behavior"]["mode"], "kick")
+        self.plugin._write_settings.assert_not_called()
+        self.assertEqual(self.plugin._seen_platforms, {"aiocqhttp", "telegram"})
 
     async def test_raw_sender_object_and_missing_role(self):
         event = FakeEvent()
@@ -416,6 +592,23 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 event.stop_event.assert_called_once()
         self.plugin._execute_behavior_actions.assert_not_awaited()
 
+    async def test_matcher_cache_reports_hits_rebuilds_and_evictions(self):
+        with patch.object(self.module.logger, "debug") as debug:
+            first = self.plugin._get_matcher(self.session)
+            self.assertIs(self.plugin._get_matcher(self.session), first)
+            self.assertEqual(self.plugin._matcher_cache_hits, 1)
+            self.assertEqual(self.plugin._matcher_cache_rebuilds, 1)
+
+            for index in range(128):
+                self.plugin._get_matcher(f"session-{index}")
+            self.assertEqual(self.plugin._matcher_cache_evictions, 1)
+            self.assertEqual(len(self.plugin._matcher_cache), 128)
+
+            self.plugin._matcher_cache_accesses = 999
+            self.plugin._get_matcher("session-127")
+            debug.assert_called_once()
+            self.assertIn("命中", debug.call_args.args[0])
+
     async def test_session_changes_only_invalidate_that_group(self):
         first = self.plugin._get_matcher(self.session)
         other = self.plugin._get_matcher("other")
@@ -453,14 +646,13 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._get_matcher(self.session)
         self.plugin._get_matcher("other")
         with tempfile.TemporaryDirectory() as directory:
-            self.plugin.rules_path = Path(directory) / "rules.json"
-            self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
+            self.use_test_database(directory)
             result = await self.plugin._process_group_command(
                 FakeEvent(admin=True), "/全局屏蔽词 添加 广告 --行为 静默", self.session
             )
             self.assertIn("已合并 2 条", result.reply)
             self.assertEqual(len(self.plugin._matcher_cache), 0)
-            saved = json.loads(self.plugin.rules_path.read_text(encoding="utf-8"))
+            saved = self.plugin._read_settings()
             self.assertEqual(saved, self.plugin.settings)
             self.assertNotIn(self.session, saved["session_rules"])
             self.assertEqual(saved["session_rules"]["other"][0]["pattern"], "keep")
@@ -490,8 +682,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         first = self.plugin._get_matcher(self.session)
         other = self.plugin._get_matcher("other")
         with tempfile.TemporaryDirectory() as directory:
-            self.plugin.rules_path = Path(directory) / "rules.json"
-            self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
+            self.use_test_database(directory)
             result = await self.plugin.add_rule()
             self.assertTrue(result["saved"])
             self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
@@ -639,8 +830,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         first_matcher = self.plugin._get_matcher(self.session)
         other_matcher = self.plugin._get_matcher("other")
         with tempfile.TemporaryDirectory() as directory:
-            self.plugin.rules_path = Path(directory) / "rules.json"
-            self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
+            self.use_test_database(directory)
             result = await self.plugin.update_rule()
             self.assertTrue(result["saved"])
             self.assertEqual([rule["id"] for rule in self.plugin.settings["session_rules"][self.session]], ["local", "keep"])
@@ -692,8 +882,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "id": "global", "type": "simple", "pattern": "代练", "behavior": {"mode": "mute"},
         })
         with tempfile.TemporaryDirectory() as directory:
-            self.plugin.rules_path = Path(directory) / "rules.json"
-            self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
+            self.use_test_database(directory)
             result = await self.plugin.update_rule()
             self.assertTrue(result["saved"])
             self.assertIn("已合并 2 条", result["merge_info"])
@@ -765,8 +954,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "id": "session", "behavior": {"mode": "reply", "reply": "群独立提示"},
         })
         with tempfile.TemporaryDirectory() as directory:
-            self.plugin.rules_path = Path(directory) / "rules.json"
-            self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
+            self.use_test_database(directory)
             self.assertEqual(await self.plugin.save_rule_behavior(), {"saved": True})
             self.assertIs(self.plugin._get_matcher("other"), other)
             self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
@@ -800,6 +988,147 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.plugin._execute_behavior_actions.assert_awaited_once_with(event, "mute", 45)
             self.assertEqual(self.plugin.settings["session_rules"][self.session][0]["behavior"]["reply"], "群独立提示")
 
+    async def test_split_guard_retracts_buffered_messages_and_punishes_once(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "split_guard_enabled": True,
+            "global_rules": [{
+                "type": "simple", "pattern": "敏感词",
+                "behavior": {"mode": "mute", "mute_duration": 45},
+            }],
+        })
+        bot = types.SimpleNamespace(call_action=AsyncMock(return_value={"status": "ok", "retcode": 0}))
+        first = FakeEvent("member")
+        first.get_sender_id = lambda: "user"
+        first.message_str = "敏"
+        first.message_obj.message_id = "first"
+        first.bot = bot
+        self.assertEqual([item async for item in self.plugin.filter_blocked_words(first)], [])
+        first.stop_event.assert_not_called()
+
+        second = FakeEvent("member")
+        second.get_sender_id = lambda: "user"
+        second.message_str = "感词"
+        second.message_obj.message_id = "second"
+        second.bot = bot
+        self.assertEqual([item async for item in self.plugin.filter_blocked_words(second)], [])
+        second.stop_event.assert_called_once()
+        self.assertEqual(bot.call_action.await_args_list, [
+            unittest.mock.call("delete_msg", message_id="first"),
+            unittest.mock.call("delete_msg", message_id="second"),
+            unittest.mock.call("set_group_ban", group_id="group", user_id="user", duration=45),
+        ])
+        self.assertEqual(len(self.plugin._split_buffers), 0)
+
+    async def test_split_guard_skips_missing_message_ids_but_still_punishes(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "split_guard_enabled": True,
+            "global_rules": [{"type": "simple", "pattern": "敏感词", "behavior": {"mode": "kick"}}],
+        })
+        bot = types.SimpleNamespace(call_action=AsyncMock(return_value={"status": "ok", "retcode": 0}))
+        first = FakeEvent("member")
+        first.get_sender_id = lambda: "user"
+        first.message_str = "敏"
+        first.bot = bot
+        self.assertEqual([item async for item in self.plugin.filter_blocked_words(first)], [])
+        second = FakeEvent("member")
+        second.get_sender_id = lambda: "user"
+        second.message_str = "感词"
+        second.message_obj.message_id = "second"
+        second.bot = bot
+        self.assertEqual([item async for item in self.plugin.filter_blocked_words(second)], [])
+        self.assertEqual(bot.call_action.await_args_list, [
+            unittest.mock.call("delete_msg", message_id="second"),
+            unittest.mock.call("set_group_kick", group_id="group", user_id="user"),
+        ])
+
+    async def test_split_guard_recall_failures_do_not_interrupt_and_are_rate_limited(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "split_guard_enabled": True,
+            "global_rules": [{"type": "simple", "pattern": "敏感词"}],
+        })
+        self.module.logger.warning = Mock()
+        bot = types.SimpleNamespace(call_action=AsyncMock(side_effect=RuntimeError("retract failed")))
+        for text, message_id in (("敏", "first"), ("感词", "second")):
+            event = FakeEvent("member")
+            event.get_sender_id = lambda: "user"
+            event.message_str = text
+            event.message_obj.message_id = message_id
+            event.bot = bot
+            self.assertEqual([item async for item in self.plugin.filter_blocked_words(event)], [])
+        self.assertEqual(bot.call_action.await_count, 2)
+        self.module.logger.warning.assert_called_once()
+        self.assertEqual(len(self.plugin._split_buffers), 0)
+
+    async def test_split_guard_does_not_buffer_self_messages_and_expires_old_items(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "split_guard_enabled": True,
+            "split_window_seconds": 1,
+            "global_rules": [{"type": "simple", "pattern": "敏感词"}],
+        })
+        self_event = FakeEvent("member")
+        self_event.get_sender_id = lambda: "bot"
+        self_event.message_str = "敏"
+        self.assertEqual([item async for item in self.plugin.filter_blocked_words(self_event)], [])
+        self.assertFalse(getattr(self.plugin, "_split_buffers", {}))
+
+        first = FakeEvent("member")
+        first.get_sender_id = lambda: "user"
+        first.message_str = "敏"
+        second = FakeEvent("member")
+        second.get_sender_id = lambda: "user"
+        second.message_str = "感词"
+        with patch.object(self.module, "monotonic", side_effect=[1.0, 3.0]):
+            self.assertEqual([item async for item in self.plugin.filter_blocked_words(first)], [])
+            self.assertEqual([item async for item in self.plugin.filter_blocked_words(second)], [])
+        self.assertEqual(len(self.plugin._split_buffers[(self.session, "user")]), 1)
+
+    async def test_group_and_user_whitelists_skip_command_and_filter_processing(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "whitelist_groups": ["group"],
+            "whitelist_users": ["trusted-user"],
+            "global_rules": [{"type": "simple", "pattern": "blocked"}],
+        })
+        group_event = FakeEvent("member")
+        group_event.message_str = "/屏蔽词 添加 should-not-run"
+        group_event.get_sender_id = lambda: "ordinary-user"
+        self.assertEqual([item async for item in self.plugin.filter_blocked_words(group_event)], [])
+        group_event.stop_event.assert_not_called()
+        self.assertEqual(len(self.plugin._matcher_cache), 0)
+
+        user_event = FakeEvent("member", group="another-group")
+        user_event.message_str = "blocked"
+        user_event.get_sender_id = lambda: "trusted-user"
+        self.assertEqual([item async for item in self.plugin.filter_blocked_words(user_event)], [])
+        user_event.stop_event.assert_not_called()
+        self.assertEqual(len(self.plugin._matcher_cache), 0)
+
+    async def test_save_rules_persists_normalization_and_split_options(self):
+        self.module.json_response = lambda data: data
+        self.module.request.json = AsyncMock(return_value={
+            "whitelist_groups": ["group-1", "group-2"],
+            "whitelist_users": ["user-1"],
+            "normalize_enabled": False,
+            "strip_spaces": True,
+            "split_guard_enabled": True,
+            "split_window_seconds": 3.5,
+            "split_max_items": 8,
+        })
+        result = await self.plugin.save_rules()
+        self.assertTrue(result["saved"])
+        self.assertEqual(
+            {key: result["settings"][key] for key in (
+                "normalize_enabled", "strip_spaces", "split_guard_enabled",
+                "split_window_seconds", "split_max_items", "whitelist_groups",
+                "whitelist_users",
+            )},
+            {
+                "normalize_enabled": False, "strip_spaces": True,
+                "split_guard_enabled": True, "split_window_seconds": 3.5,
+                "split_max_items": 8, "whitelist_groups": ["group-1", "group-2"],
+                "whitelist_users": ["user-1"],
+            },
+        )
+
     async def test_global_settings_update_preserves_independent_and_inherited_replies(self):
         self.plugin.settings = self.module.normalize_settings({
             "behavior": {"mode": "silent", "reply": "旧全局提示"},
@@ -820,6 +1149,56 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         for message, expected in [("one", "独立提示"), ("two", "新全局提示")]:
             event.message_str = message
             self.assertEqual([item async for item in self.plugin.filter_blocked_words(event)], [expected])
+
+    async def test_platform_detection_uses_configured_adapters_not_old_events(self):
+        self.plugin._seen_platforms.add("aiocqhttp")
+        self.plugin.context = types.SimpleNamespace(platform_manager=types.SimpleNamespace(
+            get_insts=lambda: [types.SimpleNamespace(config={"type": "telegram"})],
+        ))
+        self.assertFalse(self.plugin._supports_onebot_actions())
+        self.plugin.context.platform_manager.get_insts = lambda: [
+            types.SimpleNamespace(config={"type": "telegram"}),
+            types.SimpleNamespace(config={"type": "aiocqhttp"}),
+        ]
+        self.assertTrue(self.plugin._supports_onebot_actions())
+
+    async def test_non_aiocqhttp_web_api_rejects_action_behavior_changes(self):
+        self.plugin._seen_platforms.clear()
+        self.module.json_response = lambda data: data
+        self.module.error_response = lambda message, status_code: {"error": message, "status": status_code}
+        self.plugin.settings = self.module.normalize_settings({
+            "behavior": {"mode": "kick"},
+            "global_rules": [{"id": "global", "type": "simple", "pattern": "word", "behavior": {"mode": "silent"}}],
+            "session_rules": {self.session: [{"id": "session", "type": "simple", "pattern": "local"}]},
+        })
+        before = self.plugin.settings
+        self.module.request.json = AsyncMock(return_value={
+            "scope": "global", "type": "simple", "pattern": "new", "behavior": {"mode": "mute", "mute_duration": 60},
+        })
+        self.assertEqual((await self.plugin.add_rule())["status"], 400)
+        self.module.request.json = AsyncMock(return_value={
+            "id": "global", "type": "simple", "pattern": "new", "behavior": {"mode": "kick"},
+        })
+        self.assertEqual((await self.plugin.update_rule())["status"], 400)
+        self.module.request.json = AsyncMock(return_value={
+            "id": "global", "behavior": {"mode": "mute", "mute_duration": 60},
+        })
+        self.assertEqual((await self.plugin.save_rule_behavior())["status"], 400)
+        self.module.request.json = AsyncMock(return_value={
+            "behavior": {"mode": "recall", "reply": "", "mute_duration": 600},
+        })
+        self.assertEqual((await self.plugin.save_rules())["status"], 400)
+        self.assertIs(self.plugin.settings, before)
+        self.plugin._write_settings.assert_not_called()
+
+        self.module.request.json = AsyncMock(return_value={
+            "scope": "global", "type": "simple", "pattern": "inherit", "behavior": None,
+        })
+        added = await self.plugin.add_rule()
+        self.assertTrue(added["saved"])
+        self.assertNotIn("behavior", self.plugin.settings["global_rules"][-1])
+        self.assertEqual(self.plugin.settings["behavior"]["mode"], "kick")
+        self.plugin._write_settings.assert_called_once()
 
     async def test_rule_behavior_api_rejects_bad_or_stale_requests_without_changes(self):
         self.plugin.settings = self.module.normalize_settings({

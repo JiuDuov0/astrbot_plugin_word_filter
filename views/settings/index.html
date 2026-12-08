@@ -40,12 +40,33 @@
   <body>
     <main>
       <h1>屏蔽规则设置</h1>
-      <p class="hint">简单屏蔽按子串匹配；正则屏蔽按正则表达式匹配。规则保存在插件 JSON 数据文件中。</p>
+      <p class="hint">简单屏蔽按子串匹配；正则屏蔽按正则表达式匹配。规则保存在插件 SQLite 数据库中。</p>
 
       <section class="card">
         <h2>匹配设置</h2>
         <label class="field"><span><input id="use-ac" type="checkbox" style="width:auto" /> 启用 AC 自动机加速简单屏蔽词</span></label>
         <label class="field"><span><input id="case-sensitive" type="checkbox" style="width:auto" /> 区分大小写</span></label>
+        <label class="field"><span><input id="normalize-enabled" type="checkbox" style="width:auto" /> 启用文本归一化预处理</span></label>
+        <label class="field"><span><input id="strip-spaces" type="checkbox" style="width:auto" /> 归一化时去除空格、制表符和换行</span><span class="hint">去空格会降低匹配精确度；正则规则不受去空格影响。</span></label>
+        <label class="field"><span><input id="split-guard-enabled" type="checkbox" style="width:auto" /> 启用跨消息拆条检测</span></label>
+        <label class="field">
+          <span>拆条检测时间窗口（秒）</span>
+          <input id="split-window-seconds" type="number" min="0.5" max="10" step="0.1" value="2" />
+        </label>
+        <label class="field">
+          <span>拆条检测最多拼接消息数</span>
+          <input id="split-max-items" type="number" min="2" max="10" step="1" value="5" />
+        </label>
+        <label class="field">
+          <span>群聊白名单（群号，每行一项）</span>
+          <textarea id="whitelist-groups" placeholder="输入群号，每行一项"></textarea>
+          <span class="hint">白名单群聊会跳过命令处理、屏蔽词匹配和拆条检测。</span>
+        </label>
+        <label class="field">
+          <span>用户白名单（用户 ID，每行一项）</span>
+          <textarea id="whitelist-users" placeholder="输入用户 ID，每行一项"></textarea>
+          <span class="hint">用户白名单在所有群聊中生效；每行或逗号分隔一项。</span>
+        </label>
         <label class="field">
           <span>正则匹配时间预算（毫秒）</span>
           <input id="regex-timeout" type="number" min="1" max="1000" step="1" value="50" />
@@ -91,6 +112,7 @@
 
       <section class="card">
         <h2>群聊管理指令</h2>
+        <p id="action-platform-status" class="hint" role="status" aria-live="polite"></p>
         <p><code>/屏蔽词 添加 &lt;词语&gt;</code>、<code>/屏蔽词 删除 &lt;词语&gt;</code>、<code>/屏蔽词 列表</code></p>
         <p><code>/全局屏蔽词 添加|删除 &lt;词语&gt;</code>、<code>/全局正则 添加|删除 &lt;表达式&gt;</code>、<code>/全局屏蔽词 列表</code>（仅 AstrBot 管理员）</p>
         <p class="hint">支持 AstrBot 唤醒前缀。正则首尾包含空白时，使用 JSON 字符串，例如 <code>/全局正则 添加 --json " foo "</code> 或 <code>/全局正则 删除 --json " foo "</code>；JSON 中的反斜杠需写成 <code>\\</code>。</p>
@@ -105,10 +127,10 @@
           <select id="behavior">
             <option value="silent">静默（仅拦截）</option>
             <option value="reply">回复（拦截并发送提示）</option>
-            <option value="recall">撤回命中消息</option>
-            <option value="mute">禁言发言者</option>
-            <option value="kick">踢出发言者</option>
-            <option value="recall_mute_kick">撤回、禁言并踢出</option>
+            <option value="recall" data-onebot-action>撤回命中消息</option>
+            <option value="mute" data-onebot-action>禁言发言者</option>
+            <option value="kick" data-onebot-action>踢出发言者</option>
+            <option value="recall_mute_kick" data-onebot-action>撤回、禁言并踢出</option>
           </select>
         </label>
         <label class="field" id="reply-field">
@@ -121,6 +143,26 @@
           <span class="hint">默认 600 秒；禁言或“撤回、禁言并踢出”时生效。</span>
         </label>
         <p class="hint">命中后始终先静默拦截，再尝试执行所选操作。管理操作目前通过 OneBot action 接口执行；操作失败只在 AstrBot 控制台记录一次，不会向群内发送错误提示。</p>
+      </section>
+
+      <section class="card">
+        <h2>禁言计数与阶梯处罚</h2>
+        <label class="field"><span><input id="mute-policy-enabled" type="checkbox" style="width:auto" /> 启用禁言计数和阶梯处罚</span></label>
+        <p class="hint">同一群内同一成员命中的全局规则、群规则和拆条规则共享计数，其他群独立；仅成功禁言计数。关闭期间不计数。</p>
+        <label class="field">
+          <span>禁言阶梯（每行：次数:秒数）</span>
+          <textarea id="mute-tiers" placeholder="2:1200&#10;3:3600"></textarea>
+          <span class="hint">按次数递增填写；达到阶梯后使用对应时长，否则使用规则自身或全局禁言时长。</span>
+        </label>
+        <label class="field">
+          <span>踢出次数（0 为关闭）</span>
+          <input id="mute-kick-count" type="number" min="0" max="1000000" step="1" value="0" />
+        </label>
+        <label class="field">
+          <span>踢出统计天数（0 为累计次数）</span>
+          <input id="mute-kick-days" type="number" min="0" max="36500" step="1" value="0" />
+          <span class="hint">填写天数时按最近相应天数内成功禁言次数判断，达到阈值后尝试踢出。</span>
+        </label>
       </section>
 
       <div class="actions">

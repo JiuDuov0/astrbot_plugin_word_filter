@@ -12,6 +12,9 @@ const modeOptions = [
   ["mute", "禁言"], ["kick", "踢出"], ["recall_mute_kick", "撤回、禁言并踢出"],
   ["inherit", "沿用全局默认行为"],
 ];
+const onebotModes = new Set(["recall", "mute", "kick", "recall_mute_kick"]);
+const behaviorModeSelects = new Set();
+let supportsOnebotActions = false;
 let knownSessions = new Map();
 let currentSettings;
 let busy = false;
@@ -27,7 +30,8 @@ function setMessage(element, message, kind = "") {
 }
 
 function syncBehaviorFields() {
-  muteDurationField.hidden = !["mute", "recall_mute_kick"].includes(behaviorSelect.value);
+  muteDurationField.hidden = !supportsOnebotActions
+    || !["mute", "recall_mute_kick"].includes(behaviorSelect.value);
 }
 
 function createField(title, control) {
@@ -45,8 +49,10 @@ function createBehaviorEditor(initial = { mode: "silent" }) {
     const option = document.createElement("option");
     option.value = value;
     option.textContent = text;
+    option.hidden = onebotModes.has(value) && !supportsOnebotActions;
     mode.append(option);
   }
+  behaviorModeSelects.add(mode);
   mode.value = initial?.mode ?? "inherit";
   const reply = document.createElement("textarea");
   reply.maxLength = 1000;
@@ -61,7 +67,8 @@ function createBehaviorEditor(initial = { mode: "silent" }) {
   const durationLabel = createField("禁言时长（秒，留空使用全局时长）", duration);
   function syncFields() {
     replyLabel.hidden = mode.value !== "reply";
-    durationLabel.hidden = !["mute", "recall_mute_kick"].includes(mode.value);
+    durationLabel.hidden = !supportsOnebotActions
+      || !["mute", "recall_mute_kick"].includes(mode.value);
   }
   mode.addEventListener("change", syncFields);
   syncFields();
@@ -295,14 +302,58 @@ async function mutateRule(route, payload, resultStatus, verb, focus) {
   }
 }
 
+function setOnebotActionSupport(supported) {
+  supportsOnebotActions = supported === true;
+  for (const select of behaviorModeSelects) {
+    for (const option of select.children) {
+      option.hidden = onebotModes.has(option.value) && !supportsOnebotActions;
+    }
+  }
+  const status = document.getElementById("action-platform-status");
+  status.hidden = supportsOnebotActions;
+  status.textContent = supportsOnebotActions
+    ? "检测到 aiocqhttp：可配置撤回、禁言和踢出行为。"
+    : "尚未检测到 aiocqhttp：撤回、禁言和踢出仅支持 aiocqhttp，相关选项已隐藏。";
+}
+
+function parseIdList(value) {
+  return value.split(/[\n,，]/).map((item) => item.trim()).filter(Boolean);
+}
+
 function renderGlobalSettings(settings) {
   document.getElementById("use-ac").checked = settings.use_ac_automaton === true;
   document.getElementById("case-sensitive").checked = settings.case_sensitive === true;
+  document.getElementById("normalize-enabled").checked = settings.normalize_enabled !== false;
+  document.getElementById("strip-spaces").checked = settings.strip_spaces === true;
+  document.getElementById("split-guard-enabled").checked = settings.split_guard_enabled === true;
+  document.getElementById("split-window-seconds").value = settings.split_window_seconds ?? 2;
+  document.getElementById("split-max-items").value = settings.split_max_items ?? 5;
+  document.getElementById("whitelist-groups").value = (settings.whitelist_groups ?? []).join("\n");
+  document.getElementById("whitelist-users").value = (settings.whitelist_users ?? []).join("\n");
   document.getElementById("regex-timeout").value = settings.regex_timeout_ms ?? 50;
   behaviorSelect.value = settings.behavior?.mode ?? "silent";
   document.getElementById("reply").value = settings.behavior?.reply ?? "";
   document.getElementById("mute-duration").value = settings.behavior?.mute_duration ?? 600;
+  const policy = settings.mute_policy ?? {};
+  document.getElementById("mute-policy-enabled").checked = policy.enabled === true;
+  document.getElementById("mute-tiers").value = (policy.tiers ?? []).map((tier) => `${tier.count}:${tier.duration}`).join("\n");
+  document.getElementById("mute-kick-count").value = policy.kick_count ?? 0;
+  document.getElementById("mute-kick-days").value = policy.kick_days ?? 0;
   syncBehaviorFields();
+}
+
+function readMuteTiers(value) {
+  return value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
+    const match = /^(\d+)\s*[:：]\s*(\d+)$/.exec(line);
+    if (!match) throw new Error("禁言阶梯格式应为每行 次数:秒数");
+    return { count: Number(match[1]), duration: Number(match[2]) };
+  });
+}
+
+function readNonnegativeInteger(id, label) {
+  const value = String(document.getElementById(id).value).trim();
+  if (!/^\d+$/.test(value)) throw new Error(`${label}必须是非负整数`);
+  return Number(value);
 }
 
 const globalBehavior = createBehaviorEditor();
@@ -310,6 +361,7 @@ const sessionBehavior = createBehaviorEditor();
 document.getElementById("global-add-behavior").append(globalBehavior.element);
 document.getElementById("session-add-behavior").append(sessionBehavior.element);
 behaviorSelect.addEventListener("change", syncBehaviorFields);
+behaviorModeSelects.add(behaviorSelect);
 sessionSelect.addEventListener("change", () => {
   const parts = knownSessions.get(sessionSelect.value);
   if (!parts) return;
@@ -361,20 +413,33 @@ document.getElementById("get-source").addEventListener("click", async () => {
 });
 
 document.getElementById("save").addEventListener("click", async () => {
-  const payload = {
-    use_ac_automaton: document.getElementById("use-ac").checked,
-    case_sensitive: document.getElementById("case-sensitive").checked,
-    regex_timeout_ms: Number.parseInt(document.getElementById("regex-timeout").value, 10),
-    behavior: {
-      mode: behaviorSelect.value,
-      reply: document.getElementById("reply").value,
-      mute_duration: Number.parseInt(document.getElementById("mute-duration").value, 10),
-    },
-  };
   const saveButton = document.getElementById("save");
   saveButton.disabled = true;
   showStatus("正在保存…");
   try {
+    const payload = {
+      use_ac_automaton: document.getElementById("use-ac").checked,
+      case_sensitive: document.getElementById("case-sensitive").checked,
+      normalize_enabled: document.getElementById("normalize-enabled").checked,
+      strip_spaces: document.getElementById("strip-spaces").checked,
+      split_guard_enabled: document.getElementById("split-guard-enabled").checked,
+      split_window_seconds: Number.parseFloat(document.getElementById("split-window-seconds").value),
+      split_max_items: Number.parseInt(document.getElementById("split-max-items").value, 10),
+      whitelist_groups: parseIdList(document.getElementById("whitelist-groups").value),
+      whitelist_users: parseIdList(document.getElementById("whitelist-users").value),
+      regex_timeout_ms: Number.parseInt(document.getElementById("regex-timeout").value, 10),
+      mute_policy: {
+        enabled: document.getElementById("mute-policy-enabled").checked,
+        tiers: readMuteTiers(document.getElementById("mute-tiers").value),
+        kick_count: readNonnegativeInteger("mute-kick-count", "踢出次数"),
+        kick_days: readNonnegativeInteger("mute-kick-days", "踢出统计天数"),
+      },
+      behavior: {
+        mode: behaviorSelect.value,
+        reply: document.getElementById("reply").value,
+        mute_duration: Number.parseInt(document.getElementById("mute-duration").value, 10),
+      },
+    };
     const result = await bridge.apiPost("rules/save", payload);
     renderGlobalSettings(result.settings);
     showStatus("设置已保存", "success");
@@ -388,6 +453,7 @@ document.getElementById("save").addEventListener("click", async () => {
 try {
   await bridge.ready();
   const settings = await bridge.apiGet("rules");
+  setOnebotActionSupport(settings.supports_onebot_actions);
   renderRules(settings);
   renderGlobalSettings(settings);
   addButtons.forEach((button) => { button.disabled = false; });

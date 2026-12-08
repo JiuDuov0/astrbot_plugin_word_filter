@@ -6,8 +6,6 @@ display_name: 屏蔽词过滤
 short_desc: 支持简单词、正则表达式和自定义拦截行为
 social_link: https://github.com/JiuDuov0
 category: utility
-support_platforms:
-  - aiocqhttp
 astrbot_version: ">=4.30,<5"
 license: AGPL-3.0-or-later
 views:

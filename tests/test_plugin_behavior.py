@@ -10,7 +10,7 @@ import threading
 import types
 import unittest
 import zipfile
-from collections import OrderedDict, UserDict
+from collections import OrderedDict, UserDict, deque
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -79,6 +79,10 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.module = load_plugin()
         self.plugin = self.module.WordFilterPlugin.__new__(self.module.WordFilterPlugin)
         self.plugin.settings = self.module.normalize_settings({"behavior": {"mode": "kick"}})
+        self.plugin._whitelist_groups = frozenset(self.plugin.settings["whitelist_groups"])
+        self.plugin._whitelist_users = frozenset(self.plugin.settings["whitelist_users"])
+        self.plugin._last_prune_ts = None
+        self.plugin._global_matcher = None
         self.plugin._settings_lock = asyncio.Lock()
         self.plugin._matcher_cache = OrderedDict()
         self.plugin._matcher_cache_accesses = 0
@@ -188,6 +192,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(scope=scope, mode=mode):
                     self.plugin.settings = self.module.normalize_settings({"behavior": {"mode": "kick"}})
                     self.plugin._matcher_cache.clear()
+                    self.plugin._global_matcher = None
                     tool = self.plugin.llm_add_global_word if scope == "global" else self.plugin.llm_add_session_word
                     event = FakeEvent(admin=True) if scope == "global" else FakeEvent("owner")
                     result = await tool(event, "blocked", behavior=mode, **options)
@@ -543,6 +548,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     "behavior": {"reply": "过滤提示"},
                 })
                 self.plugin._matcher_cache.clear()
+                self.plugin._global_matcher = None
                 self.plugin._execute_behavior_actions = AsyncMock()
                 event = FakeEvent("member")
                 event.message_str = "/屏蔽词 添加 广告"
@@ -613,11 +619,16 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.plugin._execute_behavior_actions.assert_not_awaited()
 
     async def test_matcher_cache_reports_hits_rebuilds_and_evictions(self):
+        session_rules = {
+            key: [{"id": f"rule-{index}", "type": "simple", "pattern": f"word-{index}"}]
+            for index, key in enumerate([self.session, *(f"session-{index}" for index in range(128))])
+        }
+        self.plugin.settings = self.module.normalize_settings({"session_rules": session_rules})
         with patch.object(self.module.logger, "debug") as debug:
             first = self.plugin._get_matcher(self.session)
             self.assertIs(self.plugin._get_matcher(self.session), first)
             self.assertEqual(self.plugin._matcher_cache_hits, 1)
-            self.assertEqual(self.plugin._matcher_cache_rebuilds, 1)
+            self.assertEqual(self.plugin._matcher_cache_rebuilds, 2)
 
             for index in range(128):
                 self.plugin._get_matcher(f"session-{index}")
@@ -628,6 +639,27 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.plugin._get_matcher("session-127")
             debug.assert_called_once()
             self.assertIn("命中", debug.call_args.args[0])
+
+    async def test_empty_groups_share_global_matcher_and_session_matchers_share_regex(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [
+                {"id": "global-simple", "type": "simple", "pattern": "global"},
+                {"id": "global-regex", "type": "regex", "pattern": r"regex\d+"},
+            ],
+            "session_rules": {
+                self.session: [{"id": "local", "type": "simple", "pattern": "local"}],
+            },
+        })
+        self.plugin._global_matcher = None
+        self.plugin._matcher_cache.clear()
+        global_matcher = self.plugin._get_matcher("empty-group")
+        self.assertIs(self.plugin._get_matcher("another-empty-group"), global_matcher)
+        self.assertEqual(len(self.plugin._matcher_cache), 0)
+
+        local_matcher = self.plugin._get_matcher(self.session)
+        self.assertIs(local_matcher._regex_rules, global_matcher._regex_rules)
+        self.assertEqual(local_matcher.find_match("regex123").matched_rule["id"], "global-regex")
+        self.assertEqual(local_matcher.find_match("local").matched_rule["id"], "local")
 
     async def test_session_changes_only_invalidate_that_group(self):
         first = self.plugin._get_matcher(self.session)
@@ -1051,6 +1083,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     }],
                 })
                 self.plugin._matcher_cache.clear()
+                self.plugin._global_matcher = None
                 self.plugin._split_buffers = OrderedDict()
                 first = FakeEvent("member")
                 first.get_sender_id = lambda: "user"
@@ -1114,6 +1147,16 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.module.logger.warning.assert_called_once()
         self.assertEqual(len(self.plugin._split_buffers), 0)
 
+    async def test_split_buffer_pruning_is_throttled(self):
+        self.plugin._split_buffers = OrderedDict({
+            ("session", "sender"): deque([{"timestamp": 0}]),
+        })
+        self.plugin._last_prune_ts = 10.0
+        self.plugin._prune_split_buffers(10.1, 2.0)
+        self.assertEqual(len(self.plugin._split_buffers), 1)
+        self.plugin._prune_split_buffers(11.0, 2.0)
+        self.assertEqual(len(self.plugin._split_buffers), 0)
+
     async def test_split_guard_does_not_buffer_self_messages_and_expires_old_items(self):
         self.plugin.settings = self.module.normalize_settings({
             "split_guard_enabled": True,
@@ -1137,6 +1180,21 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([item async for item in self.plugin.filter_blocked_words(second)], [])
         self.assertEqual(len(self.plugin._split_buffers[(self.session, "user")]), 1)
 
+    async def test_split_path_normalizes_message_once_for_match_and_buffer(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "split_guard_enabled": True,
+            "global_rules": [{"type": "simple", "pattern": "never-match"}],
+        })
+        self.plugin._global_matcher = None
+        self.plugin._matcher_cache.clear()
+        matcher = self.plugin._get_matcher(self.session)
+        with patch.object(matcher, "normalize_message", wraps=matcher.normalize_message) as normalize:
+            event = FakeEvent("member")
+            event.get_sender_id = lambda: "user"
+            event.message_str = "message"
+            self.assertEqual([item async for item in self.plugin.filter_blocked_words(event)], [])
+        normalize.assert_called_once_with("message")
+
     async def test_bot_own_messages_are_not_filtered_or_processed_as_commands(self):
         self.plugin.settings = self.module.normalize_settings({
             "global_rules": [{"type": "simple", "pattern": "blocked"}],
@@ -1155,6 +1213,8 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "whitelist_users": ["trusted-user"],
             "global_rules": [{"type": "simple", "pattern": "blocked"}],
         })
+        self.plugin._whitelist_groups = frozenset(self.plugin.settings["whitelist_groups"])
+        self.plugin._whitelist_users = frozenset(self.plugin.settings["whitelist_users"])
         group_event = FakeEvent("member")
         group_event.message_str = "/屏蔽词 添加 should-not-run"
         group_event.get_sender_id = lambda: "ordinary-user"
@@ -1182,6 +1242,8 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         })
         result = await self.plugin.save_rules()
         self.assertTrue(result["saved"])
+        self.assertEqual(self.plugin._whitelist_groups, frozenset({"group-1", "group-2"}))
+        self.assertEqual(self.plugin._whitelist_users, frozenset({"user-1"}))
         self.assertEqual(
             {key: result["settings"][key] for key in (
                 "normalize_enabled", "strip_spaces", "split_guard_enabled",

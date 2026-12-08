@@ -2,6 +2,7 @@ import json
 from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
 from time import monotonic
 from uuid import uuid4
 
@@ -355,6 +356,7 @@ def _normalize_rule_behavior(value: object) -> dict:
     return normalized
 
 
+@lru_cache(maxsize=512)
 def make_group_session_key(platform_name: str, bot_id: str, group_id: str) -> str:
     if not all(
         isinstance(value, str) and value
@@ -559,12 +561,19 @@ def remove_rule_by_id(settings: dict, rule_id: str) -> dict:
 
 
 class RuleMatcher:
-    def __init__(self, settings: dict, session_rules: list[dict] | None = None):
+    def __init__(
+        self,
+        settings: dict,
+        session_rules: list[dict] | None = None,
+        compiled_regex_rules: list[tuple[dict, regex.Pattern]] | None = None,
+    ):
         self.case_sensitive = settings["case_sensitive"]
         self.normalize_enabled = settings.get("normalize_enabled", True)
         self.strip_spaces = settings.get("strip_spaces", False)
         self.regex_timeout_seconds = settings["regex_timeout_ms"] / 1000
-        rules = [*settings["global_rules"], *(session_rules or [])]
+        global_rules = settings["global_rules"]
+        rules = [*global_rules, *(session_rules or [])]
+        self._global_rule_ids = {id(rule) for rule in global_rules}
         self._simple_rules = [rule for rule in rules if rule["type"] == "simple"]
         simple_patterns = [
             (
@@ -580,17 +589,21 @@ class RuleMatcher:
             ]
         self._cross_patterns = simple_patterns
         self._cross_automaton = None
-        self._regex_rules = [
-            (
-                rule,
-                regex.compile(
-                    rule["pattern"],
-                    0 if self.case_sensitive else regex.IGNORECASE,
-                ),
-            )
-            for rule in rules
-            if rule["type"] == "regex"
-        ]
+        self._regex_rules = (
+            compiled_regex_rules
+            if compiled_regex_rules is not None
+            else [
+                (
+                    rule,
+                    regex.compile(
+                        rule["pattern"],
+                        0 if self.case_sensitive else regex.IGNORECASE,
+                    ),
+                )
+                for rule in rules
+                if rule["type"] == "regex"
+            ]
+        )
         self._automaton = None
         if settings["use_ac_automaton"] and self._simple_rules:
             self._automaton = self._build_automaton(simple_patterns)
@@ -598,11 +611,20 @@ class RuleMatcher:
         else:
             self._simple_patterns = simple_patterns
 
-    def find_match(self, message: str) -> MatchResult:
-        normalized_message = (
+    def normalize_message(self, message: str) -> str:
+        return (
             normalize_text(message, self.strip_spaces)
             if self.normalize_enabled else message
         )
+
+    def is_global_rule(self, rule: dict) -> bool:
+        return id(rule) in self._global_rule_ids
+
+    def find_match(
+        self, message: str, *, normalized_message: str | None = None
+    ) -> MatchResult:
+        if normalized_message is None:
+            normalized_message = self.normalize_message(message)
         searchable_message = (
             normalized_message
             if self.case_sensitive
@@ -695,15 +717,21 @@ class RuleMatcher:
                     break
         return self._simple_rules[best_index] if best_index is not None else None
 
-    def find_cross_match(self, joined: str, boundaries: list[int]) -> dict | None:
+    def find_cross_match(
+        self,
+        joined: str,
+        boundaries: list[int],
+        *,
+        boundaries_casefolded: bool = False,
+    ) -> dict | None:
         if not self._simple_rules:
             return None
 
         searchable_text = joined if self.case_sensitive else joined.casefold()
         searchable_boundaries = (
             boundaries
-            if self.case_sensitive
-            else [len(joined[:boundary].casefold()) for boundary in boundaries]
+            if self.case_sensitive or boundaries_casefolded
+            else _casefold_boundaries(joined, boundaries)
         )
         if not searchable_boundaries:
             return None
@@ -768,14 +796,23 @@ class RuleMatcher:
         return transitions, failures, outputs
 
 
+def _casefold_boundaries(text: str, boundaries: list[int]) -> list[int]:
+    folded_boundaries = []
+    raw_position = 0
+    folded_position = 0
+    for boundary in boundaries:
+        folded_position += len(text[raw_position:boundary].casefold())
+        folded_boundaries.append(folded_position)
+        raw_position = boundary
+    return folded_boundaries
+
+
 def find_cross_match(
     rules: list[dict], joined: str, boundaries: list[int], case_sensitive: bool
 ) -> dict | None:
     searchable_text = joined if case_sensitive else joined.casefold()
     searchable_boundaries = (
-        boundaries
-        if case_sensitive
-        else [len(joined[:boundary].casefold()) for boundary in boundaries]
+        boundaries if case_sensitive else _casefold_boundaries(joined, boundaries)
     )
     for rule in rules:
         if rule["type"] != "simple":

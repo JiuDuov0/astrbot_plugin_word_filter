@@ -194,6 +194,10 @@ class WordFilterPlugin(Star):
         self._mute_history = None
 
         self.settings, imported = SettingsStore(self.database_path).initialize(data_path / "rules.json")
+        self._whitelist_groups = frozenset(self.settings["whitelist_groups"])
+        self._whitelist_users = frozenset(self.settings["whitelist_users"])
+        self._last_prune_ts = None
+        self._global_matcher = None
         if imported:
             logger.info("已将旧版 rules.json 导入 SQLite 数据库；后续以数据库为准")
 
@@ -324,6 +328,7 @@ class WordFilterPlugin(Star):
         )
         if any(old_settings[key] != settings[key] for key in matcher_keys):
             self._matcher_cache.clear()
+            self._global_matcher = None
         else:
             for session_key in list(self._matcher_cache):
                 if old_settings["session_rules"].get(session_key, []) != settings[
@@ -331,17 +336,36 @@ class WordFilterPlugin(Star):
                 ].get(session_key, []):
                     self._matcher_cache.pop(session_key)
         self.settings = settings
+        self._whitelist_groups = frozenset(settings["whitelist_groups"])
+        self._whitelist_users = frozenset(settings["whitelist_users"])
         self._timed_out_patterns.clear()
+
+    def _get_global_matcher(self) -> RuleMatcher:
+        matcher = getattr(self, "_global_matcher", None)
+        if matcher is None:
+            matcher = RuleMatcher(self.settings, [])
+            self._global_matcher = matcher
+            self._matcher_cache_rebuilds += 1
+        return matcher
 
     def _get_matcher(self, session_key: str) -> RuleMatcher:
         self._matcher_cache_accesses += 1
+        session_rules = self.settings["session_rules"].get(session_key, [])
+        if not session_rules:
+            if getattr(self, "_global_matcher", None) is not None:
+                self._matcher_cache_hits += 1
+            matcher = self._get_global_matcher()
+            self._log_matcher_cache_stats()
+            return matcher
         matcher = self._matcher_cache.get(session_key)
         if matcher is not None:
             self._matcher_cache_hits += 1
             self._matcher_cache.move_to_end(session_key)
         else:
             matcher = RuleMatcher(
-                self.settings, self.settings["session_rules"].get(session_key, [])
+                self.settings,
+                session_rules,
+                compiled_regex_rules=self._get_global_matcher()._regex_rules,
             )
             self._matcher_cache[session_key] = matcher
             self._matcher_cache_rebuilds += 1
@@ -349,6 +373,10 @@ class WordFilterPlugin(Star):
                 self._matcher_cache.popitem(last=False)
                 self._matcher_cache_evictions += 1
 
+        self._log_matcher_cache_stats()
+        return matcher
+
+    def _log_matcher_cache_stats(self) -> None:
         if self._matcher_cache_accesses % MATCHER_CACHE_LOG_INTERVAL == 0:
             hit_rate = self._matcher_cache_hits / self._matcher_cache_accesses
             logger.debug(
@@ -358,7 +386,6 @@ class WordFilterPlugin(Star):
                 f"容量淘汰 {self._matcher_cache_evictions} 次，"
                 f"当前缓存 {len(self._matcher_cache)}/{MATCHER_CACHE_MAX_SIZE}。"
             )
-        return matcher
 
     @filter.llm_tool(name="add_session_blocked_word")
     async def llm_add_session_word(
@@ -556,6 +583,11 @@ class WordFilterPlugin(Star):
             buffers.pop((session_key, str(sender_id)), None)
 
     def _prune_split_buffers(self, now: float, window_seconds: float) -> None:
+        last_prune_ts = getattr(self, "_last_prune_ts", None)
+        prune_interval = min(1.0, window_seconds / 2)
+        if last_prune_ts is not None and now - last_prune_ts < prune_interval:
+            return
+        self._last_prune_ts = now
         buffers = getattr(self, "_split_buffers", None)
         if buffers is None:
             self._split_buffers = buffers = OrderedDict()
@@ -1033,8 +1065,8 @@ class WordFilterPlugin(Star):
         get_sender_id = getattr(event, "get_sender_id", None)
         sender_id = get_sender_id() if callable(get_sender_id) else None
         if (
-            str(group_id) in self.settings["whitelist_groups"]
-            or (sender_id is not None and str(sender_id) in self.settings["whitelist_users"])
+            str(group_id) in self._whitelist_groups
+            or (sender_id is not None and str(sender_id) in self._whitelist_users)
         ):
             self._clear_split_buffer(session_key, sender_id)
             return
@@ -1046,8 +1078,9 @@ class WordFilterPlugin(Star):
             self._clear_split_buffer(session_key, sender_id)
             return
 
+        message_text = event.message_str or ""
         command_result = await self._process_group_command(
-            event, event.message_str or "", session_key
+            event, message_text, session_key
         )
         if command_result is not None and command_result.succeeded:
             self._clear_split_buffer(session_key, sender_id)
@@ -1055,7 +1088,13 @@ class WordFilterPlugin(Star):
             yield event.plain_result(command_result.reply)
             return
 
-        result = self._get_matcher(session_key).find_match(event.message_str or "")
+        matcher = self._get_matcher(session_key)
+        normalized_text = (
+            matcher.normalize_message(message_text)
+            if self.settings["split_guard_enabled"] and sender_id is not None
+            else None
+        )
+        result = matcher.find_match(message_text, normalized_message=normalized_text)
         for pattern in result.timed_out_patterns:
             if pattern not in self._timed_out_patterns:
                 logger.warning(f"正则屏蔽词超时或匹配预算耗尽，已跳过：{pattern}")
@@ -1063,11 +1102,7 @@ class WordFilterPlugin(Star):
 
         if result.matched_rule is not None:
             self._clear_split_buffer(session_key, sender_id)
-            scope = (
-                "全局"
-                if result.matched_rule in self.settings["global_rules"]
-                else "本群会话"
-            )
+            scope = "全局" if matcher.is_global_rule(result.matched_rule) else "本群会话"
             logger.info(
                 f"已拦截命中{scope}屏蔽规则「{result.matched_rule['pattern']}」的消息"
             )
@@ -1105,10 +1140,10 @@ class WordFilterPlugin(Star):
             entries = buffers.pop(buffer_key, deque())
             while entries and now - entries[0]["timestamp"] > window_seconds:
                 entries.popleft()
-            text = event.message_str or ""
             normalized_text = (
-                normalize_text(text, self.settings["strip_spaces"])
-                if self.settings["normalize_enabled"] else text
+                normalized_text
+                if normalized_text is not None
+                else matcher.normalize_message(message_text)
             )[:1000]
             entries.append(
                 {
@@ -1128,18 +1163,24 @@ class WordFilterPlugin(Star):
                 joined_parts = []
                 boundaries = []
                 total_length = 0
+                searchable_total_length = 0
                 for index, entry in enumerate(entries):
                     remaining = 1000 - total_length
                     part = entry["text"][:remaining]
                     joined_parts.append(part)
                     total_length += len(part)
+                    searchable_total_length += (
+                        len(part) if self.settings["case_sensitive"] else len(part.casefold())
+                    )
                     if index < len(entries) - 1 and len(part) == len(entry["text"]):
-                        boundaries.append(total_length)
+                        boundaries.append(searchable_total_length)
                     if len(part) < len(entry["text"]):
                         break
                 joined = "".join(joined_parts)
-                cross_rule = self._get_matcher(session_key).find_cross_match(
-                    joined, boundaries
+                cross_rule = matcher.find_cross_match(
+                    joined,
+                    boundaries,
+                    boundaries_casefolded=not self.settings["case_sensitive"],
                 )
                 if cross_rule is not None:
                     matched_entries = list(entries)

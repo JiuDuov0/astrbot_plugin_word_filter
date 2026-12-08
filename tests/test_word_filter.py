@@ -475,6 +475,13 @@ class RuleMatcherTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "不支持的字段"):
                     normalize_settings({field: []})
 
+    def test_group_session_key_is_cached(self):
+        make_group_session_key.cache_clear()
+        first = make_group_session_key("onebot", "bot", "group")
+        second = make_group_session_key("onebot", "bot", "group")
+        self.assertIs(first, second)
+        self.assertEqual(make_group_session_key.cache_info().hits, 1)
+
     def test_session_rules_are_isolated_by_group_and_bot(self):
         first = make_group_session_key("onebot", "bot-a", "group-1")
         another_group = make_group_session_key("onebot", "bot-a", "group-2")

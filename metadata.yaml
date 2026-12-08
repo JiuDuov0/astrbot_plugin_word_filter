@@ -1,6 +1,6 @@
 name: astrbot_plugin_word_filter
 author: JiuDuo
-version: "1.0.1"
+version: "1.0.1-beta.1"
 desc: 管理简单屏蔽词和正则规则，并在命中时按设置拦截消息。
 display_name: 屏蔽词过滤
 short_desc: 支持简单词、正则表达式和自定义拦截行为

@@ -2,7 +2,7 @@
 
 为 AstrBot 群聊检测简单屏蔽词和正则表达式，并按规则拦截消息、回复提示，或在受支持的平台上撤回、禁言、踢出。配置可分别应用于全局、机器人和群。
 
-- 插件：`astrbot_plugin_word_filter` `1.0.1`
+- 插件：`astrbot_plugin_word_filter` `1.0.1-beta.1`（Beta 测试版）
 - AstrBot：`>=4.30,<5`
 - 许可：AGPL-3.0-or-later
 - 依赖：`regex>=2024.11.6`

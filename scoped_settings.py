@@ -91,6 +91,28 @@ def effective(settings, session=None, bot=None):
     return result
 
 
+def group_overrides(settings, session):
+    """Combine the two group representations with the same priority as effective()."""
+    own = deepcopy(settings.get('group_settings', {}).get(session, {}))
+    legacy_rules = settings.get('session_rules', {}).get(session)
+    if legacy_rules is not None:
+        resolved = effective(settings, session=session)
+        rules = {}
+        for rule in [*own.get('global_rules', []), *legacy_rules]:
+            rules[rule_key(rule, resolved)] = deepcopy(rule)
+        own['global_rules'] = list(rules.values())
+    legacy_policy = settings.get('session_mute_policies', {}).get(session)
+    if legacy_policy is not None:
+        current = own.get('mute_policy', {})
+        policy = {**current, **deepcopy(legacy_policy)}
+        if 'tiers' in current or 'tiers' in legacy_policy:
+            tiers = {tier['count']: deepcopy(tier) for tier in current.get('tiers', [])}
+            tiers.update({tier['count']: deepcopy(tier) for tier in legacy_policy.get('tiers', [])})
+            policy['tiers'] = [tiers[count] for count in sorted(tiers)]
+        own['mute_policy'] = policy
+    return own
+
+
 def normalize_scopes(settings, bots, groups, normalize):
     if not isinstance(bots, dict) or not isinstance(groups, dict) or len(bots) + len(groups) > 10000:
         raise ValueError('机器人和群配置必须是对象，合计最多 10000 项')
@@ -125,9 +147,6 @@ def normalize_scopes(settings, bots, groups, normalize):
 def import_legacy(payload, normalize):
     old = normalize(payload)
     groups = deepcopy(old.get('group_settings', {}))
-    for session, rules in old['session_rules'].items():
-        combined = deepcopy(rules)
-        groups.setdefault(session, {})['global_rules'] = combined
-    for session, policy in old['session_mute_policies'].items():
-        groups.setdefault(session, {})['mute_policy'] = policy
+    for session in old['session_rules'].keys() | old['session_mute_policies'].keys():
+        groups[session] = group_overrides(old, session)
     return normalize({**old, 'session_rules': {}, 'session_mute_policies': {}, 'group_settings': groups})

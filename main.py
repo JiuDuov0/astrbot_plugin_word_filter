@@ -23,7 +23,7 @@ from astrbot.api.util import get_astrbot_plugin_data_path
 from astrbot.api.web import error_response, json_response, request, stream_response
 
 from copy import deepcopy
-from .scoped_settings import FIELDS, NESTED, scope_key, effective, merge, import_legacy, rule_key
+from .scoped_settings import FIELDS, NESTED, scope_key, effective, merge, import_legacy, rule_key, group_overrides
 from .mute_history import MuteHistory
 from .settings_store import SettingsStore
 from .word_filter import (
@@ -366,13 +366,19 @@ class WordFilterPlugin(Star):
                         candidate = merge(candidate, patch)
                     else:
                         container = 'bot_settings' if scope == 'bot' else 'group_settings'
+                        if scope == 'group':
+                            own = group_overrides(candidate, key)
+                            patch = deepcopy(patch)
+                            for field, legacy in (('global_rules', 'session_rules'),
+                                                  ('mute_policy', 'session_mute_policies')):
+                                if key in candidate[legacy] and field not in patch:
+                                    patch[field] = own[field]
+                            candidate['session_rules'].pop(key, None)
+                            candidate['session_mute_policies'].pop(key, None)
                         if patch:
                             candidate[container][key] = patch
                         else:
                             candidate[container].pop(key, None)
-                        if scope == 'group':
-                            candidate['session_rules'].pop(key, None)
-                            candidate['session_mute_policies'].pop(key, None)
                     candidate = await self._run_db(normalize_settings, candidate)
                     platform = payload.get('platform')
                     resolved = (effective(candidate) if scope == 'global' else
@@ -384,7 +390,8 @@ class WordFilterPlugin(Star):
                 resolved = (effective(self.settings) if scope == 'global' else
                             effective(self.settings, bot=key) if scope == 'bot' else effective(self.settings, session=key))
                 own = ({k: self.settings[k] for k in FIELDS} if scope == 'global' else
-                       self.settings['bot_settings' if scope == 'bot' else 'group_settings'].get(key, {}))
+                       group_overrides(self.settings, key) if scope == 'group' else
+                       self.settings['bot_settings'].get(key, {}))
                 sources = {field: '全局' for field in FIELDS}
                 if scope != 'global':
                     botkey = scope_key(payload['platform'], payload['bot_id'])
@@ -422,9 +429,7 @@ class WordFilterPlugin(Star):
 
     def _group_rule_edit(self, session, operation, *args):
         resolved = self._effective(session)
-        local = deepcopy(self.settings.get('group_settings', {}).get(session, {}).get('global_rules', []))
-        legacy = self.settings.get('session_rules', {}).get(session, [])
-        local += deepcopy(legacy)
+        local = group_overrides(self.settings, session).get('global_rules', [])
         if operation is update_rule:
             identifier, pattern, kind, behavior = args
             inherited = next((r for r in resolved['global_rules'] if r['id'] == identifier), None)
@@ -618,7 +623,20 @@ class WordFilterPlugin(Star):
             for rule in rules:
                 if rule["id"] == rule_id:
                     return rule
+        for group in settings['group_settings'].values():
+            for rule in group.get('global_rules', []):
+                if rule['id'] == rule_id:
+                    return rule
         raise ValueError("未找到该屏蔽规则，可能已被删除，请刷新页面")
+
+    def _scoped_rule_session(self, rule_id):
+        if any(rule['id'] == rule_id for rule in self.settings['global_rules']):
+            return None
+        for session, rules in self.settings['session_rules'].items():
+            if any(rule['id'] == rule_id for rule in rules):
+                return session
+        return next((session for session, group in self.settings['group_settings'].items()
+                     if any(rule['id'] == rule_id for rule in group.get('global_rules', []))), None)
 
     async def _save_settings_async(self, settings: dict) -> None:
         # Caller owns _settings_lock. Preparation and persistence share the DB worker.
@@ -756,8 +774,9 @@ class WordFilterPlugin(Star):
     async def _update_session_mute_policy(self, session_key: str, changes: dict) -> dict:
         async with self._settings_lock:
             candidate = deepcopy(self.settings)
+            policy = group_overrides(candidate, session_key).get('mute_policy', {})
             group = candidate['group_settings'].setdefault(session_key, {})
-            group['mute_policy'] = {**group.get('mute_policy', {}), **changes}
+            group['mute_policy'] = {**policy, **changes}
             candidate['session_mute_policies'].pop(session_key, None)
             settings = normalize_settings(candidate)
             await self._save_settings_async(settings)
@@ -1006,8 +1025,15 @@ class WordFilterPlugin(Star):
         buffers = getattr(self, "_split_buffers", None)
         if buffers is None:
             self._split_buffers = buffers = OrderedDict()
+        active = {
+            (make_group_session_key(*key[:3]), key[3])
+            for key in getattr(self, '_event_locks', {})
+        }
         for key in list(islice(buffers, 64)):
             entries = buffers.pop(key)
+            if key in active:
+                buffers[key] = entries
+                continue
             while entries and now > entries[0].get("expires_at", entries[0]["timestamp"] + window_seconds):
                 entries.popleft()
             if entries:
@@ -1506,9 +1532,9 @@ class WordFilterPlugin(Star):
             async with self._settings_lock:
                 rule_id = payload.get("id")
                 current_rule = self._find_rule_in_settings(self.settings, rule_id)
-                settings = set_rule_behavior(
-                    self.settings, rule_id, payload["behavior"]
-                )
+                session = self._scoped_rule_session(rule_id)
+                settings = (self._group_rule_edit(session, set_rule_behavior, rule_id, payload["behavior"])
+                            if session is not None else set_rule_behavior(self.settings, rule_id, payload["behavior"]))
                 updated_rule = self._find_rule_in_settings(settings, rule_id)
                 self._validate_action_change(
                     current_rule.get("behavior", self.settings["behavior"]),
@@ -1545,11 +1571,18 @@ class WordFilterPlugin(Star):
                     added_rule = settings["global_rules"][-1]
                     merge_info = _format_merged_session_rules(self.settings, settings)
                 else:
-                    settings = add_session_word(self.settings, session_key, pattern, behavior)
-                    added_rule = settings["session_rules"][session_key][-1]
+                    # The legacy API rejects duplicates, including inherited rules, using
+                    # the group's effective normalization settings.
+                    add_session_word(self._effective(session_key), session_key, pattern, behavior)
+                    settings = self._group_rule_edit(session_key, add_global_rule, pattern, rule_type, behavior)
+                    added_rule = settings['group_settings'][session_key]['global_rules'][-1]
                     merge_info = ""
                 if behavior is None:
-                    settings = set_rule_behavior(settings, added_rule["id"], None)
+                    if scope == 'session':
+                        added_rule.pop('behavior', None)
+                        settings = normalize_settings(settings)
+                    else:
+                        settings = set_rule_behavior(settings, added_rule["id"], None)
                     added_rule = self._find_rule_in_settings(settings, added_rule["id"])
                 self._validate_action_change(
                     None,
@@ -1572,11 +1605,19 @@ class WordFilterPlugin(Star):
             async with self._settings_lock:
                 rule_id = payload.get("id")
                 current_rule = self._find_rule_in_settings(self.settings, rule_id)
-                settings = update_rule(
-                    self.settings, rule_id, payload.get("pattern"),
-                    payload.get("type"), payload["behavior"],
-                )
+                session = self._scoped_rule_session(rule_id)
+                args = (rule_id, payload.get("pattern"), payload.get("type"), payload["behavior"])
+                if session is not None and payload.get('type') != 'simple':
+                    raise ValueError('群会话规则只支持简单屏蔽词')
+                settings = (self._group_rule_edit(session, update_rule, *args)
+                            if session is not None else update_rule(self.settings, *args))
                 updated_rule = self._find_rule_in_settings(settings, rule_id)
+                if session is not None:
+                    resolved = self._effective(session)
+                    updated_key = rule_key(updated_rule, resolved)
+                    if any(rule['id'] != rule_id and rule_key(rule, resolved) == updated_key
+                           for rule in resolved['global_rules']):
+                        raise ValueError('该规则归一化后与已有规则重复')
                 self._validate_action_change(
                     current_rule.get("behavior", self.settings["behavior"]),
                     updated_rule.get("behavior", settings["behavior"]),
@@ -1594,7 +1635,10 @@ class WordFilterPlugin(Star):
             return error_response("请提供规则 ID", status_code=400)
         try:
             async with self._settings_lock:
-                settings = remove_rule_by_id(self.settings, payload.get("id"))
+                rule_id = payload.get('id')
+                session = self._scoped_rule_session(rule_id)
+                settings = (self._group_rule_edit(session, remove_rule_by_id, rule_id)
+                            if session is not None else remove_rule_by_id(self.settings, rule_id))
                 await self._save_settings_async(settings)
         except ValueError as error:
             return error_response(str(error), status_code=400)
@@ -1662,15 +1706,16 @@ class WordFilterPlugin(Star):
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=sys.maxsize)
     async def filter_blocked_words(self, event: AstrMessageEvent):
+        arrival_time = monotonic()
         # Worker awaits must not reorder fragments from the same sender.
         sender = getattr(event, "get_sender_id", lambda: None)()
         key = (str(event.get_platform_name()), str(event.message_obj.self_id),
                str(event.get_group_id()), str(sender))
         async with self._member_mute_lock(key, event_lock=True):
-            async for result in self._filter_blocked_words(event):
+            async for result in self._filter_blocked_words(event, arrival_time):
                 yield result
 
-    async def _filter_blocked_words(self, event: AstrMessageEvent):
+    async def _filter_blocked_words(self, event: AstrMessageEvent, arrival_time: float):
         platform_name = self._event_platform_name(event)
         if not hasattr(self, '_observed_bot_accounts'):
             self._observed_bot_accounts = {}
@@ -1769,7 +1814,7 @@ class WordFilterPlugin(Star):
             and sender_id is not None
             and not is_self_message
         ):
-            now = monotonic()
+            now = arrival_time
             window_seconds = settings["split_window_seconds"]
             self._prune_split_buffers(now, window_seconds)
             buffer_key = (session_key, str(sender_id))
@@ -1801,12 +1846,30 @@ class WordFilterPlugin(Star):
                 # Only matches crossing into the newest message can be newly actionable.
                 # casefold can expand a pattern (e.g. ß -> ss), so use searchable length.
                 context_length = matcher.cross_context_length
-                previous = "".join(entry["text"] for entry in list(entries)[:-1])[-context_length:]
+                previous_entries = list(entries)[:-1]
+                previous_full = "".join(entry["text"] for entry in previous_entries)
+                previous = previous_full[-context_length:]
                 current = entries[-1]["text"][:context_length]
                 joined = previous + current
-                cross_rule = matcher.find_cross_match(joined, [len(previous)])
-                if cross_rule is not None:
-                    matched_entries = list(entries)
+                cross_match = matcher.find_cross_match(joined, [len(previous)])
+                if cross_match is not None:
+                    # Map folded offsets back to the normalized, possibly trimmed message fragments.
+                    offset = max(0, len(previous_full) - context_length)
+                    position = 0
+                    folded_position = 0
+                    matched_entries = []
+                    for entry in entries:
+                        text = entry["text"]
+                        if entry is entries[-1]:
+                            fragment = current
+                        else:
+                            fragment = text[max(0, offset - position):]
+                            position += len(text)
+                        length = len(fragment if matcher.case_sensitive else fragment.casefold())
+                        if length and folded_position < cross_match.end and folded_position + length > cross_match.start:
+                            matched_entries.append(entry)
+                        folded_position += length
+                    cross_rule = cross_match.rule
                     buffers.pop(buffer_key, None)
                     logger.info(
                         f"已拦截跨消息命中简单屏蔽规则「{cross_rule['pattern']}」的消息"

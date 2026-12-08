@@ -182,10 +182,11 @@ class RuleMatcherTests(unittest.TestCase):
             ],
         })
         matcher = RuleMatcher(settings)
-        self.assertEqual(matcher.find_cross_match("ab", [1])["id"], "longer")
+        match = matcher.find_cross_match("ab", [1])
+        self.assertEqual((match.rule["id"], match.start, match.end), ("longer", 0, 2))
         self.assertIsNone(matcher.find_cross_match("ab", [2]))
         cross_automaton = matcher._cross_automaton
-        self.assertEqual(matcher.find_cross_match("abcd", [1, 3])["id"], "longer")
+        self.assertEqual(matcher.find_cross_match("abcd", [1, 3]).rule["id"], "longer")
         self.assertIs(matcher._cross_automaton, cross_automaton)
 
         priority_settings = normalize_settings({
@@ -195,13 +196,18 @@ class RuleMatcherTests(unittest.TestCase):
             ],
         })
         priority_matcher = RuleMatcher(priority_settings)
-        self.assertEqual(priority_matcher.find_cross_match("abcd", [1, 3])["id"], "later-position")
+        self.assertEqual(priority_matcher.find_cross_match("abcd", [1, 3]).rule["id"], "later-position")
 
         casefold_settings = normalize_settings({
             "global_rules": [{"id": "casefold", "type": "simple", "pattern": "SSE"}],
         })
         casefold_matcher = RuleMatcher(casefold_settings)
-        self.assertEqual(casefold_matcher.find_cross_match("Straße", [5])["id"], "casefold")
+        match = casefold_matcher.find_cross_match("Straße", [5])
+        self.assertEqual((match.rule["id"], match.start, match.end), ("casefold", 4, 7))
+        partial = self.make_matcher([{"type": "simple", "pattern": "se"}])
+        match = partial.find_cross_match("ße", [1])
+        self.assertEqual((match.start, match.end), (1, 3))
+        self.assertEqual(partial.find_cross_match("ße", [2], boundaries_casefolded=True), match)
 
     def test_simple_rule_matches_a_substring(self):
         matcher = self.make_matcher([{"type": "simple", "pattern": "广告"}])

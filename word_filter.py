@@ -63,6 +63,13 @@ class MatchResult:
     timed_out_patterns: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class CrossMatch:
+    rule: dict
+    start: int
+    end: int
+
+
 def _rule_key(rule: dict, case_sensitive: bool) -> tuple[str, str]:
     pattern = rule["pattern"]
     if rule["type"] != "regex" and not case_sensitive:
@@ -812,7 +819,8 @@ class RuleMatcher:
         boundaries: list[int],
         *,
         boundaries_casefolded: bool = False,
-    ) -> dict | None:
+    ) -> CrossMatch | None:
+        """Return the match interval in case-folded text, or original text if case-sensitive."""
         if not self._simple_rules:
             return None
 
@@ -830,6 +838,7 @@ class RuleMatcher:
         transitions, failures, outputs = self._cross_automaton
         state = 0
         best_index = None
+        best_match = None
         for end, character in enumerate(searchable_text, start=1):
             while state and character not in transitions[state]:
                 state = failures[state]
@@ -843,10 +852,11 @@ class RuleMatcher:
                     and (best_index is None or index < best_index)
                 ):
                     best_index = index
+                    best_match = CrossMatch(self._simple_rules[index], start, end)
                     if best_index == 0:
-                        return self._simple_rules[best_index]
+                        return best_match
 
-        return self._simple_rules[best_index] if best_index is not None else None
+        return best_match
 
     @staticmethod
     def _build_cross_automaton(

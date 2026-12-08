@@ -148,6 +148,200 @@ class ScopedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['pattern'] for r in self.m.effective(migrated,session=self.g)['global_rules']],['global','local'])
         self.assertEqual(migrated['session_rules'],{})
 
+    async def test_old_rule_api_survives_group_save_and_remains_editable(self):
+        target = {'scope': 'group', 'platform': 'aiocqhttp', 'bot_id': 'A', 'group_id': 'G'}
+        self.m.request.json = AsyncMock(return_value={**target, 'scope': 'session', 'type': 'simple',
+                                                      'pattern': 'legacy', 'behavior': None})
+        added = await self.p.add_rule()
+        rule_id = added['rule_id']
+        rule = self.p.settings['group_settings'][self.g]['global_rules'][0]
+        self.assertEqual(rule['id'], rule_id)
+        self.assertNotIn('behavior', rule)
+        self.assertNotIn(self.g, self.p.settings['session_rules'])
+        self.assertEqual(self.p._read_settings(), self.p.settings)
+        with patch.object(self.m, 'get_astrbot_plugin_data_path', return_value=self.temp.name):
+            restarted = self.m.WordFilterPlugin(types.SimpleNamespace(register_web_api=Mock()))
+        self.addAsyncCleanup(restarted.terminate)
+        self.assertEqual(restarted.settings, self.p.settings)
+        self.assertEqual(restarted._effective(self.g)['global_rules'][0]['id'], rule_id)
+        shown = await self.save({**target, 'action': 'get'})
+        self.assertEqual(shown['overrides']['global_rules'][0]['id'], rule_id)
+        self.assertEqual(shown['rule_sources'], ['当前群'])
+        saved = await self.save({**target, 'action': 'save', 'patch': {**shown['overrides'], 'strip_spaces': True}})
+        self.assertEqual(saved['settings']['global_rules'][0]['id'], rule_id)
+        self.assertEqual(self.p._read_settings(), self.p.settings)
+        self.m.request.json = AsyncMock(return_value={'id': rule_id, 'type': 'simple', 'pattern': 'changed', 'behavior': None})
+        self.assertTrue((await self.p.update_rule())['saved'])
+        self.m.request.json.return_value = {'id': rule_id, 'behavior': {'mode': 'mute', 'mute_duration': 60}}
+        self.p._seen_platforms.add('aiocqhttp')
+        self.assertTrue((await self.p.save_rule_behavior())['saved'])
+        self.assertEqual(self.p._effective(self.g)['global_rules'][0]['behavior']['mode'], 'mute')
+        self.m.request.json.return_value = {'id': rule_id}
+        self.assertTrue((await self.p.delete_rule())['saved'])
+        self.assertEqual(self.p._effective(self.g)['global_rules'], [])
+        self.assertEqual(self.p._read_settings(), self.p.settings)
+
+    async def test_old_rule_api_checks_effective_duplicates_and_actions(self):
+        self.p._save_settings(self.m.normalize_settings({
+            'global_rules': [{'id': 'global', 'type': 'simple', 'pattern': 'global'}],
+            'bot_settings': {self.a: {'global_rules': [{'id': 'bot', 'type': 'simple', 'pattern': 'bot'}]}},
+            'group_settings': {self.g: {'strip_symbols': True, 'case_sensitive': False,
+                                        'global_rules': [{'id': 'local', 'type': 'simple', 'pattern': 'a.b',
+                                                          'behavior': {'mode': 'reply', 'reply': 'old'}}]}},
+        }))
+        payload = {'scope': 'session', 'platform': 'aiocqhttp', 'bot_id': 'A', 'group_id': 'G',
+                   'type': 'simple', 'pattern': 'AB', 'behavior': {'mode': 'silent'}}
+        original = self.p.settings
+        for word in ('AB', 'GLOBAL', 'b.o.t'):
+            self.m.request.json = AsyncMock(return_value={**payload, 'pattern': word})
+            self.assertEqual((await self.p.add_rule())['status'], 400)
+            self.assertIs(self.p.settings, original)
+            self.assertEqual(self.p._read_settings(), original)
+        self.assertEqual(self.p._effective(self.g)['global_rules'][-1]['behavior']['reply'], 'old')
+        for changes in ({'type': 'regex'}, {'pattern': '...'}, {'behavior': {'mode': 'mute'}}):
+            self.m.request.json = AsyncMock(return_value={**payload, 'pattern': 'new', **changes})
+            self.assertEqual((await self.p.add_rule())['status'], 400)
+            self.assertIs(self.p.settings, original)
+        self.p._seen_platforms.add('aiocqhttp')
+        self.m.request.json = AsyncMock(return_value={**payload, 'pattern': 'N.e.w',
+                                                     'behavior': {'mode': 'mute', 'mute_duration': 60}})
+        result = await self.p.add_rule()
+        rule = self.p.settings['group_settings'][self.g]['global_rules'][-1]
+        self.assertEqual((rule['id'], rule['pattern'], rule['behavior']),
+                         (result['rule_id'], 'New', {'mode': 'mute', 'mute_duration': 60}))
+        self.assertEqual(self.p._read_settings(), self.p.settings)
+
+    async def test_old_rule_api_uses_group_case_and_normalization_settings(self):
+        self.p._save_settings(self.m.normalize_settings({
+            'global_rules': [{'id': 'global', 'type': 'simple', 'pattern': 'ABC'}],
+            'group_settings': {self.g: {'case_sensitive': True, 'normalize_enabled': False}},
+        }))
+        payload = {'scope': 'session', 'platform': 'aiocqhttp', 'bot_id': 'A', 'group_id': 'G',
+                   'type': 'simple', 'pattern': 'abc'}
+        self.m.request.json = AsyncMock(return_value=payload)
+        result = await self.p.add_rule()
+        self.assertTrue(result['saved'])
+        self.assertEqual(self.p.settings['group_settings'][self.g]['global_rules'][0]['pattern'], 'abc')
+        self.m.request.json.return_value = {**payload, 'pattern': 'ＡＢＣ'}
+        self.assertTrue((await self.p.add_rule())['saved'])
+        self.assertEqual(self.p.settings['group_settings'][self.g]['global_rules'][1]['pattern'], 'ＡＢＣ')
+        self.assertEqual(self.p._read_settings(), self.p.settings)
+
+    async def test_old_rule_api_edit_migrates_existing_session_rules(self):
+        self.p._save_settings(self.m.normalize_settings({
+            'session_rules': {self.g: [
+                {'id': 'legacy', 'type': 'simple', 'pattern': 'old'},
+                {'id': 'other', 'type': 'simple', 'pattern': 'other'},
+            ]},
+        }))
+        self.m.request.json = AsyncMock(return_value={
+            'id': 'legacy', 'type': 'simple', 'pattern': 'new', 'behavior': None,
+        })
+        self.assertTrue((await self.p.update_rule())['saved'])
+        self.assertNotIn(self.g, self.p.settings['session_rules'])
+        self.assertEqual([rule['pattern'] for rule in self.p.settings['group_settings'][self.g]['global_rules']], ['new', 'other'])
+        self.m.request.json.return_value = {'id': 'other'}
+        self.assertTrue((await self.p.delete_rule())['saved'])
+        self.assertEqual([rule['pattern'] for rule in self.p._effective(self.g)['global_rules']], ['new'])
+        self.assertEqual(self.p._read_settings(), self.p.settings)
+
+    async def test_old_rule_api_migrates_conflicts_with_legacy_priority(self):
+        self.p._save_settings(self.m.normalize_settings({
+            'group_settings': {self.g: {'global_rules': [
+                {'id': 'group', 'type': 'simple', 'pattern': 'same', 'behavior': {'mode': 'silent'}},
+                {'id': 'keep', 'type': 'simple', 'pattern': 'keep'}]}},
+            'session_rules': {self.g: [{'id': 'legacy', 'type': 'simple', 'pattern': 'SAME',
+                                        'behavior': {'mode': 'reply', 'reply': 'legacy'}}]},
+        }))
+        before = self.p._effective(self.g)['global_rules']
+        self.assertEqual([r['id'] for r in before], ['legacy', 'keep'])
+        payload = {'scope': 'session', 'platform': 'aiocqhttp', 'bot_id': 'A', 'group_id': 'G',
+                   'type': 'simple', 'pattern': 'new'}
+        original = self.p.settings
+        self.m.request.json = AsyncMock(return_value={**payload, 'pattern': 'same'})
+        self.assertEqual((await self.p.add_rule())['status'], 400)
+        self.assertIs(self.p.settings, original)
+        self.assertEqual(self.p._read_settings(), original)
+        self.m.request.json.return_value = payload
+        result = await self.p.add_rule()
+        rules = self.p.settings['group_settings'][self.g]['global_rules']
+        self.assertEqual(rules[:2], before)
+        self.assertEqual(rules[2]['id'], result['rule_id'])
+        self.assertEqual(rules[2]['behavior'], {'mode': 'silent'})
+        self.assertNotIn(self.g, self.p.settings['session_rules'])
+        self.assertEqual(self.p._read_settings(), self.p.settings)
+
+    async def test_legacy_and_group_rule_priority_survives_import_and_save(self):
+        settings = self.m.normalize_settings({
+            'bot_settings': {self.a: {'global_rules': [{'id': 'bot', 'type': 'simple', 'pattern': 'same'}]}},
+            'group_settings': {self.g: {'global_rules': [
+                {'id': 'group', 'type': 'simple', 'pattern': 'same'},
+                {'id': 'group-only', 'type': 'simple', 'pattern': 'other'}]}},
+            'session_rules': {self.g: [{'id': 'legacy', 'type': 'simple', 'pattern': 'SAME'}]},
+        })
+        before = self.m.effective(settings, session=self.g)
+        imported = self.m.import_legacy(settings, self.m.normalize_settings)
+        self.assertEqual(self.m.effective(imported, session=self.g), before)
+        self.p._save_settings(settings)
+        target = {'scope': 'group', 'platform': 'aiocqhttp', 'bot_id': 'A', 'group_id': 'G'}
+        shown = await self.save({**target, 'action': 'get'})
+        self.assertEqual([r['id'] for r in shown['overrides']['global_rules']], ['legacy', 'group-only'])
+        saved = await self.save({**target, 'action': 'save', 'patch': {'strip_spaces': False}})
+        self.assertEqual([r['id'] for r in saved['settings']['global_rules']], ['legacy', 'group-only'])
+        self.assertEqual(self.p._read_settings(), self.p.settings)
+        reset = await self.save({**target, 'action': 'save', 'patch': {'global_rules': []}})
+        self.assertEqual([r['id'] for r in reset['settings']['global_rules']], ['bot'])
+
+    async def test_incremental_policy_update_migrates_all_legacy_fields(self):
+        legacy = {'enabled': True, 'tiers': [{'count': 2, 'duration': 70}], 'kick_count': 4,
+                  'kick_days': 3, 'leave_cleanup_enabled': True, 'leave_cleanup_hours': 12}
+        self.p._save_settings(self.m.normalize_settings({
+            'mute_policy': {'tiers': [{'count': 1, 'duration': 10}]},
+            'group_settings': {self.g: {'mute_policy': {'tiers': [{'count': 2, 'duration': 20},
+                                                                  {'count': 3, 'duration': 30}],
+                                                       'kick_days': 8}}},
+            'session_mute_policies': {self.g: legacy},
+        }))
+        before = self.p._effective(self.g)['mute_policy']
+        original = self.p.settings
+        with self.assertRaises(ValueError):
+            await self.p._update_session_mute_policy(self.g, {'kick_count': -1})
+        self.assertIs(self.p.settings, original)
+        self.assertEqual(self.p._read_settings(), original)
+        await self.p._run_db(self.p._ensure_mute_history)
+        await self.p._run_db(self.p._mute_history.record, self.g, 'user', 123)
+        result = await self.p._update_session_mute_policy(self.g, {'kick_count': 7})
+        self.assertEqual(result, {**before, 'kick_count': 7})
+        self.assertEqual(await self.p._run_db(self.p._mute_history.count, self.g, 'user'), 1)
+        self.assertEqual(result['tiers'], [{'count': 1, 'duration': 10}, {'count': 2, 'duration': 70},
+                                           {'count': 3, 'duration': 30}])
+        self.assertNotIn(self.g, self.p.settings['session_mute_policies'])
+        self.assertEqual(self.p._read_settings(), self.p.settings)
+        previous = self.p.settings
+        with self.assertRaises(ValueError):
+            await self.p._update_session_mute_policy(self.g, {'kick_count': -1})
+        self.assertIs(self.p.settings, previous)
+        self.assertEqual(self.p._read_settings(), previous)
+
+    async def test_scope_save_and_import_preserve_legacy_policy_tiers(self):
+        settings = self.m.normalize_settings({
+            'group_settings': {self.g: {'mute_policy': {'tiers': [{'count': 2, 'duration': 20},
+                                                                  {'count': 3, 'duration': 30}]}}},
+            'session_mute_policies': {self.g: {'enabled': True, 'tiers': [{'count': 2, 'duration': 70}],
+                                                'kick_count': 4}},
+        })
+        before = self.m.effective(settings, session=self.g)['mute_policy']
+        imported = self.m.import_legacy(settings, self.m.normalize_settings)
+        self.assertEqual(self.m.effective(imported, session=self.g)['mute_policy'], before)
+        self.p._save_settings(settings)
+        target = {'scope': 'group', 'platform': 'aiocqhttp', 'bot_id': 'A', 'group_id': 'G'}
+        shown = await self.save({**target, 'action': 'get'})
+        self.assertEqual(shown['overrides']['mute_policy']['kick_count'], 4)
+        self.assertEqual(shown['tier_sources'], ['当前群', '当前群'])
+        result = await self.save({**target, 'action': 'save', 'patch': {'strip_spaces': True}})
+        self.assertEqual(result['settings']['mute_policy'], before)
+        self.assertEqual(self.p._read_settings(), self.p.settings)
+
     async def test_old_development_database_is_not_used(self):
         self.assertEqual(self.p.database_path.name,'scoped_word_filter.sqlite3')
 

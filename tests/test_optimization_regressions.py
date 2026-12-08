@@ -1,7 +1,8 @@
 import asyncio
 import threading
 import unittest
-from unittest.mock import Mock
+from collections import OrderedDict
+from unittest.mock import AsyncMock, Mock, call, patch
 from test_plugin_behavior import PluginBehaviorTests, FakeEvent
 from test_mute_policy import MutePolicyTests
 
@@ -10,6 +11,7 @@ class SplitRegressionTests(PluginBehaviorTests):
     def setUp(self):
         super().setUp()
         self.plugin._mute_history = None
+        self.plugin._split_buffers = OrderedDict()
 
     # Do not rerun the inherited test suite in this regression class.
     async def send_text(self, text):
@@ -63,6 +65,87 @@ class SplitRegressionTests(PluginBehaviorTests):
         self.assertFalse(await self.send_text("色.？"))
         self.assertTrue(await self.send_text("¥）图"))
         self.assertTrue(await self.send_text("色.？”¥）图"))
+
+    async def test_split_recall_only_matching_messages(self):
+        bot = Mock(call_action=AsyncMock(return_value={"status": "ok"}))
+        for pattern, messages, expected, options in (
+            ("foobar", [("unrelated", "无关消息"), ("one", "foo"), ("two", "bar")], ["one", "two"], {}),
+            ("strassex", [("unrelated", "无关"), ("one", "xxＳＴＲＡ"), ("empty", "。"), ("two", "ß"), ("three", "Ｅx!")], ["one", "two", "three"], {"strip_symbols": True}),
+            ("se", [("unrelated", "无关"), ("one", "ß"), ("two", "e")], ["one", "two"], {}),
+        ):
+            with self.subTest(pattern=pattern):
+                self.plugin.settings = self.module.normalize_settings({
+                    "split_guard_enabled": True, **options,
+                    "global_rules": [{"type": "simple", "pattern": pattern, "behavior": {"mode": "recall"}}],
+                })
+                self.plugin._global_matcher = None
+                self.plugin._matcher_cache.clear()
+                self.plugin._split_buffers.clear()
+                bot.call_action.reset_mock()
+                for message_id, text in messages:
+                    event = FakeEvent()
+                    event.get_sender_id = lambda: "user"
+                    event.message_str = text
+                    event.message_obj.message_id = message_id
+                    event.bot = bot
+                    _ = [item async for item in self.plugin.filter_blocked_words(event)]
+                self.assertEqual(bot.call_action.await_args_list, [call("delete_msg", message_id=item) for item in expected])
+
+    async def test_split_window_uses_ingress_time_not_processing_time(self):
+        for first_at, second_at, release_at, expected in ((1.0, 4.0, 5.0, False), (1.0, 2.0, 10.0, True)):
+            with self.subTest(expected=expected):
+                self.plugin.settings = self.module.normalize_settings({
+                    "split_guard_enabled": True, "split_window_seconds": 2,
+                    "global_rules": [{"type": "simple", "pattern": "foobar"}, {"type": "regex", "pattern": "never"}],
+                })
+                self.plugin._global_matcher = None
+                self.plugin._matcher_cache.clear()
+                self.plugin._split_buffers.clear()
+                self.plugin._last_prune_ts = None
+                started, release = asyncio.Event(), asyncio.Event()
+                original = self.plugin._match_message
+                async def delayed(matcher, text, normalized):
+                    if text == "foo":
+                        started.set()
+                        await release.wait()
+                    return await original(matcher, text, normalized)
+                clock = [first_at]
+                with patch.object(self.module, "monotonic", side_effect=lambda: clock[0]), patch.object(self.plugin, "_match_message", side_effect=delayed):
+                    first = asyncio.create_task(self.send_text("foo"))
+                    await started.wait()
+                    clock[0] = second_at
+                    second = asyncio.create_task(self.send_text("bar"))
+                    await asyncio.sleep(0)
+                    clock[0] = release_at
+                    release.set()
+                    self.assertFalse(await first)
+                    self.assertEqual(await second, expected)
+
+    async def test_pruning_does_not_remove_pending_sender_buffer(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "split_guard_enabled": True, "split_window_seconds": 2,
+            "global_rules": [{"type": "simple", "pattern": "foobar"}],
+        })
+        started, release = asyncio.Event(), asyncio.Event()
+        original = self.plugin._match_message
+        async def delayed(matcher, text, normalized):
+            if text == "bar":
+                started.set()
+                await release.wait()
+            return await original(matcher, text, normalized)
+        clock = [1.0]
+        with patch.object(self.module, "monotonic", side_effect=lambda: clock[0]), patch.object(self.plugin, "_match_message", side_effect=delayed):
+            self.assertFalse(await self.send_text("foo"))
+            clock[0] = 2.0
+            pending = asyncio.create_task(self.send_text("bar"))
+            await started.wait()
+            clock[0] = 10.0
+            other = FakeEvent()
+            other.get_sender_id = lambda: "other"
+            other.message_str = "unrelated"
+            _ = [item async for item in self.plugin.filter_blocked_words(other)]
+            release.set()
+            self.assertTrue(await pending)
 
     async def test_regex_worker_does_not_block_loop_and_is_bounded(self):
         release = threading.Event()

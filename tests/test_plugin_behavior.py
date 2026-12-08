@@ -756,9 +756,10 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
             self.module.request.json.return_value = {"scope": "global", "type": "simple", "pattern": "广告"}
             result = await self.plugin.add_rule()
-            self.assertIn("已合并 1 条", result["merge_info"])
+            self.assertEqual(result["merge_info"], "")
             self.assertNotIn(self.session, result["settings"]["session_rules"])
-            self.assertEqual(len(self.plugin._matcher_cache), 0)
+            self.assertEqual(self.plugin._effective(self.session)['global_rules'][0]['id'],
+                             result['settings']['group_settings'][self.session]['global_rules'][0]['id'])
             self.assertEqual(self.plugin._read_settings(), self.plugin.settings)
 
             self.module.request.json.return_value = {"scope": "global", "type": "regex", "pattern": " foo "}

@@ -1,14 +1,50 @@
 import json
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
 from .word_filter import normalize_settings
 
+CURRENT_SCHEMA_VERSION = 1
+MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {}
+
 
 class SettingsStore:
     def __init__(self, path: Path):
         self.path = path
+
+    @staticmethod
+    def _get_schema_version(connection: sqlite3.Connection) -> int:
+        row = connection.execute(
+            "SELECT value FROM settings_metadata WHERE key = 'schema_version'"
+        ).fetchone()
+        if row is None:
+            raise ValueError("规则数据库缺少初始化标记，请检查数据库")
+        try:
+            version = int(row[0])
+        except (TypeError, ValueError) as error:
+            raise ValueError("规则数据库版本号无效") from error
+        if version <= 0:
+            raise ValueError("规则数据库版本号必须为正整数")
+        if version > CURRENT_SCHEMA_VERSION:
+            raise ValueError("规则数据库版本不受支持，请升级插件")
+        return version
+
+    @staticmethod
+    def _migrate_to_current(
+        connection: sqlite3.Connection, version: int
+    ) -> None:
+        while version < CURRENT_SCHEMA_VERSION:
+            migration = MIGRATIONS.get(version)
+            if migration is None:
+                raise ValueError(f"缺少规则数据库 v{version} 的升级迁移")
+            migration(connection)
+            version += 1
+            connection.execute(
+                "UPDATE settings_metadata SET value = ? WHERE key = 'schema_version'",
+                (str(version),),
+            )
 
     @staticmethod
     def _create_tables(connection: sqlite3.Connection) -> None:
@@ -38,17 +74,16 @@ class SettingsStore:
                  for position, rule in enumerate(rules)],
             )
         connection.execute(
-            "INSERT INTO settings_metadata (key, value) VALUES ('schema_version', '1') "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            "INSERT INTO settings_metadata (key, value) VALUES ('schema_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(CURRENT_SCHEMA_VERSION),),
         )
 
     @staticmethod
     def _read(connection: sqlite3.Connection) -> dict:
-        version = connection.execute(
-            "SELECT value FROM settings_metadata WHERE key = 'schema_version'"
-        ).fetchone()
-        if version is None or version[0] != "1":
-            raise ValueError("规则数据库未初始化或版本不受支持")
+        version = SettingsStore._get_schema_version(connection)
+        if version != CURRENT_SCHEMA_VERSION:
+            raise ValueError("规则数据库版本需要先升级")
         values = {key: json.loads(value) for key, value in connection.execute("SELECT key, value FROM settings")}
         expected = set(normalize_settings({})) - {"global_rules", "session_rules"}
         if set(values) != expected:
@@ -76,6 +111,8 @@ class SettingsStore:
                     "SELECT value FROM settings_metadata WHERE key = 'schema_version'"
                 ).fetchone()
                 if initialized is not None:
+                    version = self._get_schema_version(connection)
+                    self._migrate_to_current(connection, version)
                     return self._read(connection), False
                 if connection.execute("SELECT 1 FROM settings LIMIT 1").fetchone() or connection.execute(
                     "SELECT 1 FROM rules LIMIT 1"
@@ -83,7 +120,7 @@ class SettingsStore:
                     raise ValueError("规则数据库缺少初始化标记，请检查数据库")
                 imported = legacy_path.exists()
                 if imported:
-                    with legacy_path.open("r", encoding="utf-8") as source:
+                    with legacy_path.open("r", encoding="utf-8-sig") as source:
                         settings = normalize_settings(json.load(source))
                 else:
                     settings = normalize_settings({})
@@ -97,8 +134,9 @@ class SettingsStore:
                 return self._read(connection)
 
     def save(self, settings: dict) -> None:
+        normalized = normalize_settings(settings)
         with closing(sqlite3.connect(self.path)) as connection:
             connection.execute("BEGIN IMMEDIATE")
             with connection:
                 self._read(connection)
-                self._write(connection, settings)
+                self._write(connection, normalized)

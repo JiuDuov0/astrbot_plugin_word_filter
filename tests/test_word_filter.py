@@ -49,12 +49,13 @@ class RuleMatcherTests(unittest.TestCase):
         }))
         self.assertIsNotNone(stripped.find_match("A\tB").matched_rule)
 
-    def test_regex_uses_original_text_when_stripping_spaces(self):
+    def test_regex_preserves_spaces_while_still_normalizing_text(self):
         matcher = RuleMatcher(normalize_settings({
             "strip_spaces": True,
-            "global_rules": [{"type": "regex", "pattern": r"A\s+B"}],
+            "global_rules": [{"type": "regex", "pattern": r"foo.*bar"}],
         }))
-        self.assertIsNotNone(matcher.find_match("A B").matched_rule)
+        self.assertIsNotNone(matcher.find_match("f\u200boo bar").matched_rule)
+        self.assertIsNotNone(matcher.find_match("ｆｏｏ bar").matched_rule)
 
     def test_disabling_normalization_preserves_original_simple_text(self):
         matcher = RuleMatcher(normalize_settings({
@@ -62,6 +63,29 @@ class RuleMatcherTests(unittest.TestCase):
             "global_rules": [{"type": "simple", "pattern": "ABC"}],
         }))
         self.assertIsNone(matcher.find_match("ＡＢＣ").matched_rule)
+
+    def test_simple_words_are_stripped_after_normalization_and_removable(self):
+        with self.assertRaisesRegex(ValueError, "归一化后不能为空"):
+            normalize_settings({
+                "global_rules": [{"type": "simple", "pattern": "\u200b   \u200b"}],
+            })
+
+        global_settings = normalize_settings({
+            "global_rules": [{"id": "global", "type": "simple", "pattern": "ABC"}],
+        })
+        self.assertEqual(
+            remove_global_word(global_settings, "\u200bＡＢＣ\u200b")["global_rules"],
+            [],
+        )
+        session_settings = normalize_settings({
+            "session_rules": {
+                "group": [{"id": "session", "type": "simple", "pattern": "ABC"}],
+            },
+        })
+        self.assertEqual(
+            remove_session_word(session_settings, "group", "\u200bＡＢＣ\u200b")["session_rules"],
+            {},
+        )
 
     def test_normalization_conflicts_are_explained(self):
         with self.assertRaisesRegex(ValueError, "归一化后与已有全局/本群规则重复"):

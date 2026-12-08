@@ -99,11 +99,17 @@ def _format_llm_rule_behavior(behavior: dict, settings: dict) -> str:
 
 
 def _find_llm_rule(
-    rules: list[dict], pattern: str, rule_type: str, case_sensitive: bool
+    rules: list[dict], pattern: str, rule_type: str, case_sensitive: bool,
+    normalize_enabled: bool = True, strip_spaces: bool = False,
 ) -> dict:
     if not isinstance(pattern, str):
         raise ValueError("原规则内容必须是字符串")
-    normalized_pattern = pattern.strip() if rule_type == "simple" else pattern
+    normalized_pattern = pattern
+    if rule_type == "simple":
+        normalized_pattern = pattern.strip()
+        if normalize_enabled:
+            normalized_pattern = normalize_text(normalized_pattern, strip_spaces)
+        normalized_pattern = normalized_pattern.strip()
     key = (
         normalized_pattern
         if case_sensitive or rule_type == "regex"
@@ -248,7 +254,7 @@ class WordFilterPlugin(Star):
     async def get_rules(self):
         return json_response({
             **self.settings,
-            "supports_onebot_actions": ONEBOT_PLATFORM_NAME in self._seen_platforms,
+            "supports_onebot_actions": self._supports_onebot_actions(),
         })
 
     @staticmethod
@@ -447,7 +453,8 @@ class WordFilterPlugin(Star):
             async with self._settings_lock:
                 rules = self.settings["session_rules"].get(session_key, [])
                 rule = _find_llm_rule(
-                    rules, old_word, "simple", self.settings["case_sensitive"]
+                    rules, old_word, "simple", self.settings["case_sensitive"],
+                    self.settings["normalize_enabled"], self.settings["strip_spaces"],
                 )
                 updated_behavior = _updated_llm_behavior(
                     rule, behavior, mute_duration, reply
@@ -496,7 +503,8 @@ class WordFilterPlugin(Star):
             async with self._settings_lock:
                 rule = _find_llm_rule(
                     self.settings["global_rules"], old_pattern, rule_type,
-                    self.settings["case_sensitive"],
+                    self.settings["case_sensitive"], self.settings["normalize_enabled"],
+                    self.settings["strip_spaces"],
                 )
                 updated_behavior = _updated_llm_behavior(
                     rule, behavior, mute_duration, reply
@@ -561,6 +569,14 @@ class WordFilterPlugin(Star):
     async def _execute_split_match_actions(
         self, event, rule: dict, entries: list[dict]
     ) -> None:
+        behavior = rule.get("behavior", {})
+        mode = behavior.get("mode", self.settings["behavior"]["mode"])
+        mute_duration = behavior.get(
+            "mute_duration", self.settings["behavior"]["mute_duration"]
+        )
+        if mode not in ONEBOT_ACTION_MODES:
+            return
+
         platform_name = str(event.get_platform_name())
         if not self._supports_onebot_actions(event):
             if platform_name not in self._reported_unsupported_actions:
@@ -570,29 +586,25 @@ class WordFilterPlugin(Star):
                 self._reported_unsupported_actions.add(platform_name)
             return
 
-        failure_key = (platform_name, "split_delete_msg")
-        had_failure = False
-        for entry in entries:
-            message_id = entry["message_id"]
-            if message_id is None or message_id == "":
-                continue
-            try:
-                await self._call_group_action(event, "delete_msg", message_id=message_id)
-            except Exception as error:
-                had_failure = True
-                if failure_key not in self._reported_action_failures:
-                    self._reported_action_failures.add(failure_key)
-                    logger.warning(
-                        f"拆条命中后撤回消息失败（{platform_name}）：{str(error)[:300]}"
-                    )
-        if not had_failure:
-            self._reported_action_failures.discard(failure_key)
+        if mode in {"recall", "recall_mute_kick"}:
+            failure_key = (platform_name, "split_delete_msg")
+            had_failure = False
+            for entry in entries:
+                message_id = entry["message_id"]
+                if message_id is None or message_id == "":
+                    continue
+                try:
+                    await self._call_group_action(event, "delete_msg", message_id=message_id)
+                except Exception as error:
+                    had_failure = True
+                    if failure_key not in self._reported_action_failures:
+                        self._reported_action_failures.add(failure_key)
+                        logger.warning(
+                            f"拆条命中后撤回消息失败（{platform_name}）：{str(error)[:300]}"
+                        )
+            if not had_failure:
+                self._reported_action_failures.discard(failure_key)
 
-        behavior = rule.get("behavior", {})
-        mode = behavior.get("mode", self.settings["behavior"]["mode"])
-        mute_duration = behavior.get(
-            "mute_duration", self.settings["behavior"]["mute_duration"]
-        )
         if mode == "mute":
             await self._execute_behavior_actions(event, "mute", mute_duration)
         elif mode == "kick":
@@ -1030,6 +1042,10 @@ class WordFilterPlugin(Star):
             sender_id is not None
             and str(sender_id) == str(event.message_obj.self_id)
         )
+        if is_self_message:
+            self._clear_split_buffer(session_key, sender_id)
+            return
+
         command_result = await self._process_group_command(
             event, event.message_str or "", session_key
         )

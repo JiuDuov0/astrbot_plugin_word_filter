@@ -299,7 +299,7 @@ def _normalize_rule_list(
         if rule_type == "simple":
             pattern = pattern.strip()
             if normalize_enabled:
-                pattern = normalize_text(pattern, strip_spaces)
+                pattern = normalize_text(pattern, strip_spaces).strip()
             if not pattern:
                 raise ValueError("屏蔽内容归一化后不能为空")
         if len(pattern) > MAX_PATTERN_LENGTH:
@@ -442,7 +442,7 @@ def remove_global_rule(settings: dict, pattern: str, rule_type: str = "simple") 
     if rule_type == "simple":
         pattern = pattern.strip()
         if normalized["normalize_enabled"]:
-            pattern = normalize_text(pattern, normalized["strip_spaces"])
+            pattern = normalize_text(pattern, normalized["strip_spaces"]).strip()
     key = _rule_key(
         {"type": rule_type, "pattern": pattern}, normalized["case_sensitive"]
     )
@@ -509,7 +509,7 @@ def remove_session_word(settings: dict, session_key: str, word: str) -> dict:
     normalized = normalize_settings(settings)
     word = word.strip()
     if normalized["normalize_enabled"]:
-        word = normalize_text(word, normalized["strip_spaces"])
+        word = normalize_text(word, normalized["strip_spaces"]).strip()
     key = _rule_key({"type": "simple", "pattern": word}, normalized["case_sensitive"])
     rules = normalized["session_rules"].get(session_key, [])
     remaining = [
@@ -618,9 +618,9 @@ class RuleMatcher:
                 return MatchResult(rule)
 
         regex_message = (
-            message
-            if self.strip_spaces or not self.normalize_enabled
-            else normalized_message
+            normalize_text(message, strip_spaces=False)
+            if self.normalize_enabled and self.strip_spaces
+            else message if not self.normalize_enabled else normalized_message
         )
         deadline = monotonic() + self.regex_timeout_seconds
         timed_out_patterns = []

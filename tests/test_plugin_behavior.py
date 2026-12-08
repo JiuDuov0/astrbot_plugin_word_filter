@@ -97,6 +97,16 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.module.SettingsStore(self.plugin.database_path).initialize(Path(directory) / "rules.json")
         self.plugin._write_settings = self.module.WordFilterPlugin._write_settings.__get__(self.plugin)
 
+    async def test_get_rules_detects_configured_onebot_before_first_message(self):
+        self.module.json_response = lambda data: data
+        instance = types.SimpleNamespace(config={"type": "aiocqhttp"})
+        self.plugin.context = types.SimpleNamespace(
+            platform_manager=types.SimpleNamespace(get_insts=lambda: [instance])
+        )
+        self.plugin._seen_platforms = set()
+        result = await self.plugin.get_rules()
+        self.assertTrue(result["supports_onebot_actions"])
+
     async def test_first_start_creates_default_settings_and_reloads_rules(self):
         context = types.SimpleNamespace(register_web_api=Mock())
         with tempfile.TemporaryDirectory() as directory:
@@ -340,6 +350,16 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("已修改", result)
         self.assertEqual(self.plugin.settings["global_rules"][1]["pattern"], r"new\\d+")
+
+    async def test_llm_global_rule_update_finds_normalized_simple_pattern(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"id": "global", "type": "simple", "pattern": "ABC"}],
+        })
+        result = await self.plugin.llm_update_global_rule(
+            FakeEvent(admin=True), "ＡＢＣ", "changed", rule_type="simple",
+        )
+        self.assertIn("已修改", result)
+        self.assertEqual(self.plugin.settings["global_rules"][0]["pattern"], "changed")
 
     async def test_llm_global_rule_update_merges_group_duplicates_and_preserves_id(self):
         self.plugin.settings = self.module.normalize_settings({
@@ -1013,11 +1033,44 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item async for item in self.plugin.filter_blocked_words(second)], [])
         second.stop_event.assert_called_once()
         self.assertEqual(bot.call_action.await_args_list, [
-            unittest.mock.call("delete_msg", message_id="first"),
-            unittest.mock.call("delete_msg", message_id="second"),
             unittest.mock.call("set_group_ban", group_id="group", user_id="user", duration=45),
         ])
         self.assertEqual(len(self.plugin._split_buffers), 0)
+
+    async def test_split_guard_silent_and_reply_do_not_recall_messages(self):
+        bot = types.SimpleNamespace(call_action=AsyncMock(return_value={"status": "ok"}))
+        for mode, expected_reply in (("silent", []), ("reply", ["matched reply"])):
+            with self.subTest(mode=mode):
+                behavior = {"mode": mode}
+                if mode == "reply":
+                    behavior["reply"] = "matched reply"
+                self.plugin.settings = self.module.normalize_settings({
+                    "split_guard_enabled": True,
+                    "global_rules": [{
+                        "type": "simple", "pattern": "敏感词", "behavior": behavior,
+                    }],
+                })
+                self.plugin._matcher_cache.clear()
+                self.plugin._split_buffers = OrderedDict()
+                first = FakeEvent("member")
+                first.get_sender_id = lambda: "user"
+                first.message_str = "敏"
+                first.message_obj.message_id = "first"
+                first.bot = bot
+                second = FakeEvent("member")
+                second.get_sender_id = lambda: "user"
+                second.message_str = "感词"
+                second.message_obj.message_id = "second"
+                second.bot = bot
+                second.plain_result = lambda text: text
+                self.assertEqual(
+                    [item async for item in self.plugin.filter_blocked_words(first)], []
+                )
+                self.assertEqual(
+                    [item async for item in self.plugin.filter_blocked_words(second)],
+                    expected_reply,
+                )
+        bot.call_action.assert_not_awaited()
 
     async def test_split_guard_skips_missing_message_ids_but_still_punishes(self):
         self.plugin.settings = self.module.normalize_settings({
@@ -1037,14 +1090,16 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
         second.bot = bot
         self.assertEqual([item async for item in self.plugin.filter_blocked_words(second)], [])
         self.assertEqual(bot.call_action.await_args_list, [
-            unittest.mock.call("delete_msg", message_id="second"),
             unittest.mock.call("set_group_kick", group_id="group", user_id="user"),
         ])
 
     async def test_split_guard_recall_failures_do_not_interrupt_and_are_rate_limited(self):
         self.plugin.settings = self.module.normalize_settings({
             "split_guard_enabled": True,
-            "global_rules": [{"type": "simple", "pattern": "敏感词"}],
+            "global_rules": [{
+                "type": "simple", "pattern": "敏感词",
+                "behavior": {"mode": "recall"},
+            }],
         })
         self.module.logger.warning = Mock()
         bot = types.SimpleNamespace(call_action=AsyncMock(side_effect=RuntimeError("retract failed")))
@@ -1081,6 +1136,18 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([item async for item in self.plugin.filter_blocked_words(first)], [])
             self.assertEqual([item async for item in self.plugin.filter_blocked_words(second)], [])
         self.assertEqual(len(self.plugin._split_buffers[(self.session, "user")]), 1)
+
+    async def test_bot_own_messages_are_not_filtered_or_processed_as_commands(self):
+        self.plugin.settings = self.module.normalize_settings({
+            "global_rules": [{"type": "simple", "pattern": "blocked"}],
+        })
+        event = FakeEvent("member")
+        event.get_sender_id = lambda: "bot"
+        event.message_str = "blocked"
+        result = [item async for item in self.plugin.filter_blocked_words(event)]
+        self.assertEqual(result, [])
+        event.stop_event.assert_not_called()
+        self.assertEqual(self.plugin._matcher_cache_accesses, 0)
 
     async def test_group_and_user_whitelists_skip_command_and_filter_processing(self):
         self.plugin.settings = self.module.normalize_settings({

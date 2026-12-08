@@ -21,6 +21,7 @@ class SettingsMigrationTests(unittest.TestCase):
         self.database = self.data / "mute_history.sqlite3"
         self.legacy = self.data / "rules.json"
         self.store = self.module.SettingsStore(self.database)
+        self.store_globals = self.module.SettingsStore._get_schema_version.__globals__
         self.context = types.SimpleNamespace(register_web_api=Mock())
 
     def start_plugin(self):
@@ -58,6 +59,66 @@ class SettingsMigrationTests(unittest.TestCase):
         self.assertEqual(self.start_plugin().settings, updated)
         self.assertEqual(self.start_plugin().settings, updated)
         self.assertEqual(history.count("session", "user"), 1)
+
+    def test_legacy_settings_with_utf8_bom_import_successfully(self):
+        settings = self.legacy_settings()
+        self.legacy.write_text("\ufeff" + json.dumps(settings, ensure_ascii=False), encoding="utf-8")
+        imported, was_imported = self.store.initialize(self.legacy)
+        self.assertTrue(was_imported)
+        self.assertEqual(imported, settings)
+
+    def test_schema_migrations_run_incrementally_during_initialize(self):
+        initial, _ = self.store.initialize(self.legacy)
+        migrations = []
+
+        def migrate_v1_to_v2(connection):
+            migrations.append(1)
+
+        with patch.dict(
+            self.store_globals,
+            {
+                "CURRENT_SCHEMA_VERSION": 2,
+                "MIGRATIONS": {1: migrate_v1_to_v2},
+            },
+        ):
+            self.assertEqual(self.store.initialize(self.legacy), (initial, False))
+            self.assertEqual(migrations, [1])
+            self.assertEqual(self.store.load(), initial)
+            with closing(sqlite3.connect(self.database)) as connection:
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT value FROM settings_metadata WHERE key = 'schema_version'"
+                    ).fetchone()[0],
+                    "2",
+                )
+
+    def test_failed_schema_migration_rolls_back_version_and_data(self):
+        initial, _ = self.store.initialize(self.legacy)
+
+        def fail_migration(connection):
+            connection.execute(
+                "UPDATE settings SET value = 'false' WHERE key = 'case_sensitive'"
+            )
+            raise RuntimeError("migration failed")
+
+        with patch.dict(
+            self.store_globals,
+            {
+                "CURRENT_SCHEMA_VERSION": 2,
+                "MIGRATIONS": {1: fail_migration},
+            },
+        ):
+            with self.assertRaisesRegex(RuntimeError, "migration failed"):
+                self.store.initialize(self.legacy)
+
+        self.assertEqual(self.store.load(), initial)
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT value FROM settings_metadata WHERE key = 'schema_version'"
+                ).fetchone()[0],
+                "1",
+            )
 
     def test_invalid_legacy_and_transaction_failure_can_retry_without_partial_data(self):
         self.legacy.write_text("{broken", encoding="utf-8")
@@ -111,6 +172,35 @@ class SettingsMigrationTests(unittest.TestCase):
             self.store.save(original)
         with closing(sqlite3.connect(self.database)) as connection:
             self.assertEqual(connection.execute("SELECT value FROM settings_metadata").fetchone()[0], "999")
+
+    def test_read_rejects_missing_and_unknown_settings_keys(self):
+        self.store.initialize(self.legacy)
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute(
+                "INSERT INTO settings (key, value) VALUES ('unknown_field', 'true')"
+            )
+        with self.assertRaisesRegex(ValueError, "字段缺失或不受支持"):
+            self.store.load()
+
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("DELETE FROM settings WHERE key = 'unknown_field'")
+            connection.execute("DELETE FROM settings WHERE key = 'case_sensitive'")
+        with self.assertRaisesRegex(ValueError, "字段缺失或不受支持"):
+            self.store.load()
+
+    def test_save_normalizes_before_writing_and_rejects_invalid_input_without_changes(self):
+        original, _ = self.store.initialize(self.legacy)
+        partial = {
+            "global_rules": [{"id": "new-rule", "type": "simple", "pattern": "new"}]
+        }
+        self.store.save(partial)
+        normalized = self.module.normalize_settings(partial)
+        self.assertEqual(self.store.load(), normalized)
+
+        with self.assertRaisesRegex(ValueError, "不支持的字段"):
+            self.store.save({**partial, "unknown_field": True})
+        self.assertEqual(self.store.load(), normalized)
+        self.assertNotEqual(self.store.load(), original)
 
     def test_failed_update_rolls_back_previous_settings_and_rules(self):
         original = self.legacy_settings()

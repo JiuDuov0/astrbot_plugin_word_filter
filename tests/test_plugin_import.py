@@ -21,6 +21,7 @@ class PluginImportTests(unittest.TestCase):
         event.filter = types.SimpleNamespace(
             llm_tool=lambda **kwargs: lambda function: function,
             event_message_type=lambda *args, **kwargs: lambda function: function,
+            on_astrbot_loaded=lambda *args, **kwargs: lambda function: function,
             EventMessageType=types.SimpleNamespace(ALL=object()),
         )
         star = types.ModuleType("astrbot.api.star")

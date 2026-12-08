@@ -125,3 +125,96 @@ class ScopedTests(unittest.IsolatedAsyncioTestCase):
     async def test_non_onebot_scope_rejects_punishment(self):
         result=await self.save({'scope':'bot','platform':'discord','bot_id':'A','action':'save','patch':{'global_rules':[{'type':'simple','pattern':'x','behavior':{'mode':'kick'}}]}})
         self.assertEqual(result['status'],400)
+
+    async def test_fivefix_split_windows_are_independent(self):
+        from collections import OrderedDict, deque
+        short = self.m.scope_key('aiocqhttp', 'B', 'G')
+        self.p._split_buffers = OrderedDict({
+            (self.g, 'user'): deque([{'timestamp': 0, 'expires_at': 10, 'text': 'a'}]),
+            (short, 'user'): deque([{'timestamp': 0, 'expires_at': .5, 'text': 'b'}]),
+        })
+        self.p._last_prune_ts = None
+        self.p._prune_split_buffers(2, .5)
+        self.assertIn((self.g, 'user'), self.p._split_buffers)
+        self.assertNotIn((short, 'user'), self.p._split_buffers)
+
+    async def test_fivefix_inherited_normalized_edit(self):
+        self.p._save_settings(self.m.normalize_settings({
+            'global_rules': [{'type': 'simple', 'pattern': 'a b'}],
+            'group_settings': {self.g: {'strip_spaces': True}}}))
+        self.assertIsNotNone(self.p._get_matcher(self.g).find_match('ab').matched_rule)
+        result = await self.p.llm_update_session_word(self.event(role='admin'), 'a b', 'changed')
+        self.assertIn('已修改', result)
+        self.assertEqual(self.p.settings['global_rules'][0]['pattern'], 'a b')
+        self.assertEqual(self.p._effective(self.g)['global_rules'][0]['pattern'], 'changed')
+
+    async def test_fivefix_hot_matcher_does_not_resolve_or_copy(self):
+        self.p._save_settings(self.m.normalize_settings({'bot_settings': {self.a: {'strip_spaces': True}}}))
+        matcher = self.p._get_matcher(self.g)
+        with patch.object(self.m, 'effective', side_effect=AssertionError('hot path copied settings')):
+            for _ in range(10):
+                self.assertIs(self.p._get_matcher(self.g), matcher)
+
+    async def test_fivefix_punishment_change_reuses_matcher_and_buffer(self):
+        from collections import OrderedDict, deque
+        self.p._save_settings(self.m.normalize_settings({'bot_settings': {self.a: {'strip_spaces': True}}}))
+        matcher = self.p._get_matcher(self.g)
+        self.p._split_buffers = OrderedDict({(self.g, 'user'): deque([{'timestamp': 0, 'expires_at':10, 'text':'a'}])})
+        candidate = self.m.normalize_settings({**self.p.settings, 'group_settings': {self.g: {'behavior': {'mute_duration': 99}}}})
+        await self.p._save_settings_async(candidate)
+        self.assertIs(self.p._get_matcher(self.g), matcher)
+        self.assertIn((self.g,'user'), self.p._split_buffers)
+        self.assertEqual(self.p._effective(self.g)['behavior']['mute_duration'], 99)
+
+    async def test_fivefix_whitelist_sets_are_cached_and_invalidated(self):
+        pair = self.p._whitelists(self.g, self.p._effective(self.g))
+        self.assertIsInstance(pair[0], frozenset)
+        self.assertIs(pair, self.p._whitelists(self.g, self.p._effective(self.g)))
+        self.p._save_settings(self.m.normalize_settings({'group_settings': {self.g: {'whitelist_users': ['user']}}}))
+        self.assertIn('user', self.p._whitelists(self.g, self.p._effective(self.g))[1])
+
+    async def test_fivefix_cleanup_queries_coalesce_and_cancel_isolated(self):
+        event = self.event()
+        started, release = asyncio.Event(), asyncio.Event()
+        async def action(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return []
+        event.bot.call_action.side_effect = action
+        self.p._notice_events = {self.g: event}
+        jobs = [asyncio.create_task(self.p._cleanup_members(self.g)) for _ in range(20)]
+        await asyncio.wait_for(started.wait(), 2)
+        jobs[0].cancel()
+        release.set()
+        result = await asyncio.gather(*jobs, return_exceptions=True)
+        self.assertIsInstance(result[0], asyncio.CancelledError)
+        self.assertTrue(all(value == [] for value in result[1:]))
+        self.assertEqual(event.bot.call_action.await_count, 1)
+
+    async def test_fivefix_cleanup_rechecks_disabled_policy_after_query(self):
+        self.p._save_settings(self.m.normalize_settings({'mute_policy': {'leave_cleanup_enabled': True}}))
+        await self.p._run_db(self.p._ensure_mute_history)
+        await self.p._run_db(self.p._mute_history.record, self.g, 'user', 1)
+        await self.p._run_db(self.p._mute_history.schedule_leave_cleanup, self.g, 'user', 1)
+        event = self.event()
+        async def action(*args, **kwargs):
+            candidate = self.m.normalize_settings({**self.p.settings, 'mute_policy': {'leave_cleanup_enabled': False}})
+            await self.p._save_settings_async(candidate)
+            return []
+        event.bot.call_action.side_effect = action
+        self.p._notice_events = {self.g: event}
+        await self.p._run_leave_cleanup(self.g, 'user', 1)
+        self.assertEqual(await self.p._run_db(self.p._mute_history.count, self.g, 'user'), 1)
+
+    async def test_fivefix_actual_due_tasks_share_query(self):
+        self.p._save_settings(self.m.normalize_settings({'mute_policy': {'leave_cleanup_enabled': True}}))
+        await self.p._run_db(self.p._ensure_mute_history)
+        for index in range(10):
+            await self.p._run_db(self.p._mute_history.record, self.g, str(index), 1)
+            await self.p._run_db(self.p._mute_history.schedule_leave_cleanup, self.g, str(index), 1)
+        event = self.event()
+        event.bot.call_action.return_value = []
+        self.p._notice_events = {self.g: event}
+        await asyncio.gather(*(self.p._run_leave_cleanup(self.g, str(index), 1) for index in range(10)))
+        self.assertEqual(event.bot.call_action.await_count, 1)
+        self.assertEqual(await self.p._run_db(self.p._mute_history.pending_leave_cleanups), [])

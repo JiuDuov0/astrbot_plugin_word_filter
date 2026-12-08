@@ -123,6 +123,10 @@ def _find_llm_rule(
     )
     for rule in rules:
         rule_key = rule["pattern"]
+        if rule_type == "simple":
+            rule_key = rule_key.strip()
+            if normalize_enabled:
+                rule_key = normalize_text(rule_key, strip_spaces).strip()
         if rule_type == "simple" and not case_sensitive:
             rule_key = rule_key.casefold()
         if rule["type"] == rule_type and rule_key == key:
@@ -274,6 +278,17 @@ class WordFilterPlugin(Star):
             cache[session] = effective(self.settings, session=session)
         return cache[session]
 
+    def _whitelists(self, session, settings):
+        root, cache = getattr(self, '_whitelist_cache', (None, {}))
+        if root is not self.settings:
+            self._whitelist_cache = (self.settings, {})
+            cache = self._whitelist_cache[1]
+        if session not in cache:
+            if len(cache) >= 512:
+                cache.pop(next(iter(cache)))
+            cache[session] = (frozenset(settings['whitelist_groups']), frozenset(settings['whitelist_users']))
+        return cache[session]
+
     def _event_settings(self, event):
         return self._effective(make_group_session_key(
             self._event_platform_name(event), str(event.message_obj.self_id), str(event.get_group_id())))
@@ -309,7 +324,7 @@ class WordFilterPlugin(Star):
                         if scope == 'group':
                             candidate['session_rules'].pop(key, None)
                             candidate['session_mute_policies'].pop(key, None)
-                    candidate = normalize_settings(candidate)
+                    candidate = await self._run_db(normalize_settings, candidate)
                     platform = payload.get('platform')
                     resolved = (effective(candidate) if scope == 'global' else
                                 effective(candidate, bot=key) if scope == 'bot' else effective(candidate, session=key))
@@ -531,58 +546,64 @@ class WordFilterPlugin(Star):
         raise ValueError("未找到该屏蔽规则，可能已被删除，请刷新页面")
 
     async def _save_settings_async(self, settings: dict) -> None:
-        # The caller holds _settings_lock until both persistence and publication finish.
+        # Caller owns _settings_lock. Preparation and persistence share the DB worker.
+        sessions = self._publication_sessions()
+        prepared = []
+        def commit():
+            decisions = self._prepare_publication(settings, sessions)
+            self._write_settings(settings)
+            prepared.append(decisions)
         try:
-            await self._run_db(self._write_settings, settings)
+            await self._run_db(commit)
         except asyncio.CancelledError:
-            # _run_db has waited for the successful commit before propagating cancellation.
-            self._publish_settings(settings)
+            if prepared:
+                self._publish_settings(settings, prepared[0])
             raise
-        self._publish_settings(settings)
+        self._publish_settings(settings, prepared[0])
 
     def _save_settings(self, settings: dict) -> None:
         self._write_settings(settings)
         self._publish_settings(settings)
 
-    def _publish_settings(self, settings: dict) -> None:
+    def _prepare_publication(self, settings, sessions):
+        old = self.settings
+        matcher_keys = ('global_rules', 'case_sensitive', 'use_ac_automaton',
+                        'regex_timeout_ms', 'normalize_enabled', 'strip_spaces')
+        split_keys = ('global_rules', 'case_sensitive', 'normalize_enabled', 'strip_spaces',
+                      'split_guard_enabled', 'split_window_seconds', 'split_max_items')
+        decisions = {}
+        for session in sessions:
+            try:
+                before = effective(old, session=session)
+                after = effective(settings, session=session)
+            except ValueError:
+                before = {**old, 'global_rules': old['global_rules'] + old['session_rules'].get(session, [])}
+                after = {**settings, 'global_rules': settings['global_rules'] + settings['session_rules'].get(session, [])}
+            decisions[session] = (
+                any(before[k] != after[k] for k in matcher_keys),
+                any(before[k] != after[k] for k in split_keys),
+            )
+        return decisions
+
+    def _publication_sessions(self):
+        return set(self._matcher_cache) | {key[0] for key in getattr(self, '_split_buffers', {})}
+
+    def _publish_settings(self, settings: dict, decisions=None) -> None:
         old_settings = self.settings
-        if any(old_settings.get(k) != settings.get(k) for k in ('bot_settings', 'group_settings')):
-            for session in list(self._matcher_cache):
-                try:
-                    changed = effective(old_settings, session=session) != effective(settings, session=session)
-                except ValueError:
-                    changed = True
-                if changed:
-                    self._matcher_cache.pop(session, None)
-            for buffer_key in list(getattr(self, '_split_buffers', {})):
-                if effective(old_settings, session=buffer_key[0]) != effective(settings, session=buffer_key[0]):
-                    self._split_buffers.pop(buffer_key, None)
-        split_keys = ("normalize_enabled", "strip_spaces", "case_sensitive",
-                      "split_guard_enabled", "split_window_seconds", "split_max_items",
-                      "global_rules", "session_rules")
-        if any(old_settings[key] != settings[key] for key in split_keys):
-            getattr(self, "_split_buffers", {}).clear()
-            self._last_prune_ts = None
-        matcher_keys = (
-            "global_rules",
-            "case_sensitive",
-            "use_ac_automaton",
-            "regex_timeout_ms",
-            "normalize_enabled",
-            "strip_spaces",
-        )
-        if any(old_settings[key] != settings[key] for key in matcher_keys):
-            self._matcher_cache.clear()
+        if decisions is None:
+            decisions = self._prepare_publication(settings, self._publication_sessions())
+        # Sessions first seen while persistence awaited cannot use the old cache/buffer.
+        for session in list(self._matcher_cache):
+            if decisions.get(session, (True, True))[0]:
+                self._matcher_cache.pop(session, None)
+        for key in list(getattr(self, '_split_buffers', {})):
+            if decisions.get(key[0], (True, True))[1]:
+                self._split_buffers.pop(key, None)
+        if any(old_settings[k] != settings[k] for k in self._MATCH_KEYS):
             self._global_matcher = None
-        else:
-            for session_key in list(self._matcher_cache):
-                if old_settings["session_rules"].get(session_key, []) != settings[
-                    "session_rules"
-                ].get(session_key, []):
-                    self._matcher_cache.pop(session_key)
         self.settings = settings
-        self._whitelist_groups = frozenset(settings["whitelist_groups"])
-        self._whitelist_users = frozenset(settings["whitelist_users"])
+        self._whitelist_groups = frozenset(settings['whitelist_groups'])
+        self._whitelist_users = frozenset(settings['whitelist_users'])
         self._timed_out_patterns.clear()
 
     def _get_global_matcher(self) -> RuleMatcher:
@@ -593,19 +614,31 @@ class WordFilterPlugin(Star):
             self._matcher_cache_rebuilds += 1
         return matcher
 
+    _MATCH_KEYS = ('global_rules', 'case_sensitive', 'normalize_enabled', 'strip_spaces',
+                   'use_ac_automaton', 'regex_timeout_ms')
+
+    def _global_effective(self):
+        root, value = getattr(self, '_global_effective_cache', (None, None))
+        if root is not self.settings:
+            value = effective(self.settings)
+            self._global_effective_cache = (self.settings, value)
+        return value
+
     def _get_matcher(self, session_key: str) -> RuleMatcher:
         if self.settings.get('bot_settings') or self.settings.get('group_settings'):
-            resolved = self._effective(session_key)
-            if resolved == effective(self.settings):
-                return self._get_global_matcher()
             matcher = self._matcher_cache.get(session_key)
-            if matcher is None:
-                matcher = RuleMatcher(normalize_settings(self._effective(session_key)))
-                self._matcher_cache[session_key] = matcher
-                if len(self._matcher_cache) > MATCHER_CACHE_MAX_SIZE:
-                    self._matcher_cache.popitem(last=False)
-            else:
+            if matcher is not None:
                 self._matcher_cache.move_to_end(session_key)
+                return matcher
+            resolved = self._effective(session_key)
+            global_settings = self._global_effective()
+            if all(resolved[k] == global_settings[k] for k in self._MATCH_KEYS):
+                matcher = self._get_global_matcher()
+            else:
+                matcher = RuleMatcher(normalize_settings(resolved))
+            self._matcher_cache[session_key] = matcher
+            if len(self._matcher_cache) > MATCHER_CACHE_MAX_SIZE:
+                self._matcher_cache.popitem(last=False)
             return matcher
         self._matcher_cache_accesses += 1
         session_rules = self.settings["session_rules"].get(session_key, [])
@@ -899,7 +932,7 @@ class WordFilterPlugin(Star):
             self._split_buffers = buffers = OrderedDict()
         for key in list(islice(buffers, 64)):
             entries = buffers.pop(key)
-            while entries and now - entries[0]["timestamp"] > window_seconds:
+            while entries and now > entries[0].get("expires_at", entries[0]["timestamp"] + window_seconds):
                 entries.popleft()
             if entries:
                 buffers[key] = entries
@@ -1056,8 +1089,56 @@ class WordFilterPlugin(Star):
             self._run_leave_cleanup(session, user_id, delete_after)
         )
 
+    async def _fetch_cleanup_members(self, session):
+        if not hasattr(self, '_cleanup_query_slots'):
+            self._cleanup_query_slots = asyncio.Semaphore(2)
+        async with self._cleanup_query_slots:
+            # Let simultaneously due member tasks join the same request.
+            await asyncio.sleep(0)
+            event = getattr(self, '_notice_events', {}).get(session)
+            bot = getattr(event, 'bot', None)
+            if bot is None:
+                _, bot_id, _ = json.loads(session)
+                manager = getattr(getattr(self, 'context', None), 'platform_manager', None)
+                for instance in getattr(manager, 'get_insts', lambda: [])() or []:
+                    client = getattr(instance, 'get_client', lambda: None)()
+                    if str(getattr(client, 'self_id', '')) == bot_id:
+                        bot = client
+                        break
+            call = getattr(bot, 'call_action', None) or getattr(getattr(bot, 'api', None), 'call_action', None)
+            if not callable(call):
+                raise RuntimeError('无法查询群成员，暂不清理')
+            response = await asyncio.wait_for(call('get_group_member_list', group_id=json.loads(session)[2]), timeout=15)
+            if isinstance(response, dict):
+                if response.get('status', 'ok') not in {'ok', 'success'} or response.get('retcode', 0) != 0:
+                    raise RuntimeError('查询群成员失败，暂不清理')
+                response = response.get('data')
+            if not isinstance(response, list) or any(not isinstance(member, dict) or 'user_id' not in member for member in response):
+                raise RuntimeError('群成员响应无效，暂不清理')
+            return response
+
+    async def _cleanup_members(self, session):
+        if not hasattr(self, '_cleanup_queries'):
+            self._cleanup_queries = {}
+        task = self._cleanup_queries.get(session)
+        if task is None:
+            task = asyncio.create_task(self._fetch_cleanup_members(session))
+            self._cleanup_queries[session] = task
+            def finished(done):
+                if self._cleanup_queries.get(session) is done:
+                    self._cleanup_queries.pop(session, None)
+                if not done.cancelled():
+                    done.exception()  # retrieve errors even if all waiters cancelled
+            task.add_done_callback(finished)
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if task.done() and self._cleanup_queries.get(session) is task:
+                self._cleanup_queries.pop(session, None)
+
     async def _run_leave_cleanup(self, session: str, user_id: str, delete_after: float) -> None:
         key = (session, user_id)
+        retry_delay = 60
         try:
             while True:
                 await asyncio.sleep(max(0, delete_after - time()))
@@ -1069,26 +1150,10 @@ class WordFilterPlugin(Star):
                         if not policy['leave_cleanup_enabled']:
                             await self._run_db(self._mute_history.cancel_leave_cleanup, session, user_id)
                             return
-                        event = getattr(self, '_notice_events', {}).get(session)
-                        bot = getattr(event, 'bot', None)
-                        if bot is None:
-                            _, bot_id, _ = json.loads(session)
-                            manager = getattr(getattr(self, 'context', None), 'platform_manager', None)
-                            for instance in getattr(manager, 'get_insts', lambda: [])() or []:
-                                client = getattr(instance, 'get_client', lambda: None)()
-                                if str(getattr(client, 'self_id', '')) == bot_id:
-                                    bot = client
-                                    break
-                        call = getattr(bot, 'call_action', None) or getattr(getattr(bot, 'api', None), 'call_action', None)
-                        if not callable(call):
-                            raise RuntimeError('无法查询群成员，暂不清理')
-                        response = await call('get_group_member_list', group_id=json.loads(session)[2])
-                        if isinstance(response, dict):
-                            if response.get('status', 'ok') not in {'ok', 'success'} or response.get('retcode', 0) != 0:
-                                raise RuntimeError('查询群成员失败，暂不清理')
-                            response = response.get('data')
-                        if not isinstance(response, list) or any(not isinstance(member, dict) or 'user_id' not in member for member in response):
-                            raise RuntimeError('群成员响应无效，暂不清理')
+                        response = await self._cleanup_members(session)
+                        if not self._effective(session)['mute_policy']['leave_cleanup_enabled']:
+                            await self._run_db(self._mute_history.cancel_leave_cleanup, session, user_id)
+                            return
                         if any(str(member['user_id']) == user_id for member in response):
                             await self._run_db(self._mute_history.cancel_leave_cleanup, session, user_id)
                             return
@@ -1100,10 +1165,14 @@ class WordFilterPlugin(Star):
                         )
                     return
                 except Exception as error:
-                    logger.warning(
-                        f"清理退群成员禁言计数失败，将在 60 秒后重试：{str(error)[:300]}"
-                    )
-                    await asyncio.sleep(60)
+                    if not hasattr(self, '_cleanup_warning_times'):
+                        self._cleanup_warning_times = {}
+                    now = monotonic()
+                    if now - self._cleanup_warning_times.get(session, float('-inf')) >= retry_delay:
+                        self._cleanup_warning_times[session] = now
+                        logger.warning(f"清理退群成员禁言计数失败，将在 {retry_delay} 秒后重试：{str(error)[:300]}")
+                    await asyncio.sleep(retry_delay)
+                    retry_delay = min(900, retry_delay * 2)
         except asyncio.CancelledError:
             raise
         finally:
@@ -1542,11 +1611,12 @@ class WordFilterPlugin(Star):
             str(group_id),
         )
         settings = self._effective(session_key)
+        group_whitelist, user_whitelist = self._whitelists(session_key, settings)
         get_sender_id = getattr(event, "get_sender_id", None)
         sender_id = get_sender_id() if callable(get_sender_id) else None
         if (
-            str(group_id) in settings["whitelist_groups"]
-            or (sender_id is not None and str(sender_id) in settings["whitelist_users"])
+            str(group_id) in group_whitelist
+            or (sender_id is not None and str(sender_id) in user_whitelist)
         ):
             self._clear_split_buffer(session_key, sender_id)
             return
@@ -1622,7 +1692,7 @@ class WordFilterPlugin(Star):
             buffer_key = (session_key, str(sender_id))
             buffers = self._split_buffers
             entries = buffers.pop(buffer_key, deque())
-            while entries and now - entries[0]["timestamp"] > window_seconds:
+            while entries and now > entries[0].get("expires_at", entries[0]["timestamp"] + window_seconds):
                 entries.popleft()
             normalized_text = (
                 normalized_text
@@ -1634,6 +1704,7 @@ class WordFilterPlugin(Star):
                     "text": normalized_text,
                     "message_id": getattr(event.message_obj, "message_id", None),
                     "timestamp": now,
+                    "expires_at": now + window_seconds,
                 }
             )
             while len(entries) > settings["split_max_items"]:
@@ -1684,6 +1755,12 @@ class WordFilterPlugin(Star):
         if cleanup_tasks:
             await asyncio.gather(*cleanup_tasks, return_exceptions=True)
         getattr(self, "_leave_cleanup_tasks", {}).clear()
+        queries = list(getattr(self, '_cleanup_queries', {}).values())
+        for task in queries:
+            task.cancel()
+        if queries:
+            await asyncio.gather(*queries, return_exceptions=True)
+        getattr(self, '_cleanup_queries', {}).clear()
         if self._mute_history is not None:
             await self._run_db(self._mute_history.close)
             self._mute_history = None

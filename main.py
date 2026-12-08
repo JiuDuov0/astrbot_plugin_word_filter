@@ -21,6 +21,8 @@ from astrbot.api.star import Context, Star
 from astrbot.api.util import get_astrbot_plugin_data_path
 from astrbot.api.web import error_response, json_response, request, stream_response
 
+from copy import deepcopy
+from .scoped_settings import FIELDS, NESTED, scope_key, effective, merge, import_legacy
 from .mute_history import MuteHistory
 from .settings_store import SettingsStore
 from .word_filter import (
@@ -187,7 +189,7 @@ class WordFilterPlugin(Star):
         super().__init__(context)
         data_path = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
         data_path.mkdir(parents=True, exist_ok=True)
-        self.database_path = data_path / "mute_history.sqlite3"
+        self.database_path = data_path / "scoped_word_filter.sqlite3"
         self._timed_out_patterns: set[str] = set()
         self._split_buffers = OrderedDict()
         self._reported_action_failures: set[tuple[str, str]] = set()
@@ -211,6 +213,7 @@ class WordFilterPlugin(Star):
         self._matcher_cache_hits = 0
         self._matcher_cache_rebuilds = 0
         self._matcher_cache_evictions = 0
+        context.register_web_api(f"/{PLUGIN_NAME}/scoped", self.scoped_config, ["POST"], "Read or save scoped settings")
         context.register_web_api(
             f"/{PLUGIN_NAME}/rules",
             self.get_rules,
@@ -259,6 +262,95 @@ class WordFilterPlugin(Star):
             ["GET"],
             "Download plugin source code",
         )
+
+    def _effective(self, session):
+        root, cache = getattr(self, '_effective_cache', (None, {}))
+        if root is not self.settings:
+            self._effective_cache = (self.settings, {})
+            cache = self._effective_cache[1]
+        if session not in cache:
+            if len(cache) >= 512:
+                cache.pop(next(iter(cache)))
+            cache[session] = effective(self.settings, session=session)
+        return cache[session]
+
+    def _event_settings(self, event):
+        return self._effective(make_group_session_key(
+            self._event_platform_name(event), str(event.message_obj.self_id), str(event.get_group_id())))
+
+    async def scoped_config(self):
+        payload = await request.json(default=None)
+        try:
+            if not isinstance(payload, dict):
+                raise ValueError('配置请求必须是对象')
+            if payload.get('action', 'get') not in {'get', 'save'}:
+                raise ValueError('操作必须为 get 或 save')
+            scope = payload.get('scope', 'global')
+            if scope not in {'global', 'bot', 'group'}:
+                raise ValueError('作用域无效')
+            key = None
+            if scope != 'global':
+                key = scope_key(payload.get('platform'), payload.get('bot_id'),
+                                payload.get('group_id') if scope == 'group' else None)
+            async with self._settings_lock:
+                if payload.get('action', 'get') != 'get':
+                    patch = payload.get('patch')
+                    if not isinstance(patch, dict) or set(patch) - FIELDS:
+                        raise ValueError('覆盖设置包含未知字段')
+                    candidate = deepcopy(self.settings)
+                    if scope == 'global':
+                        candidate = merge(candidate, patch)
+                    else:
+                        container = 'bot_settings' if scope == 'bot' else 'group_settings'
+                        if patch:
+                            candidate[container][key] = patch
+                        else:
+                            candidate[container].pop(key, None)
+                        if scope == 'group':
+                            candidate['session_rules'].pop(key, None)
+                            candidate['session_mute_policies'].pop(key, None)
+                    candidate = normalize_settings(candidate)
+                    platform = payload.get('platform')
+                    resolved = (effective(candidate) if scope == 'global' else
+                                effective(candidate, bot=key) if scope == 'bot' else effective(candidate, session=key))
+                    if scope != 'global' and platform != ONEBOT_PLATFORM_NAME:
+                        if (resolved['behavior']['mode'] in ONEBOT_ACTION_MODES or resolved['mute_policy']['enabled'] or resolved['mute_policy']['leave_cleanup_enabled'] or any(r.get('behavior', {}).get('mode') in ONEBOT_ACTION_MODES for r in resolved['global_rules'])):
+                            raise ValueError('禁言、踢出和退群清理仅支持 aiocqhttp')
+                    await self._save_settings_async(candidate)
+                resolved = (effective(self.settings) if scope == 'global' else
+                            effective(self.settings, bot=key) if scope == 'bot' else effective(self.settings, session=key))
+                own = ({k: self.settings[k] for k in FIELDS} if scope == 'global' else
+                       self.settings['bot_settings' if scope == 'bot' else 'group_settings'].get(key, {}))
+                sources = {field: '全局' for field in FIELDS}
+                if scope != 'global':
+                    botkey = scope_key(payload['platform'], payload['bot_id'])
+                    for field in self.settings['bot_settings'].get(botkey, {}):
+                        sources[field] = '机器人'
+                if scope == 'group':
+                    for field in own:
+                        sources[field] = '当前群'
+                field_sources = {}
+                for field in NESTED:
+                    field_sources[field] = {sub: '全局' for sub in resolved[field]}
+                    if scope != 'global':
+                        for sub in self.settings['bot_settings'].get(botkey, {}).get(field, {}):
+                            field_sources[field][sub] = '机器人'
+                    if scope == 'group':
+                        for sub in own.get(field, {}):
+                            field_sources[field][sub] = '当前群'
+                return json_response({'settings': resolved, 'overrides': own, 'sources': sources, 'field_sources': field_sources})
+        except ValueError as error:
+            return error_response(str(error), status_code=400)
+
+    def _group_rule_edit(self, session, operation, *args):
+        # Copy inherited rules on first mutation. Never mutate the parent list.
+        resolved = self._effective(session)
+        temporary = normalize_settings(resolved)
+        updated = operation(temporary, *args)
+        candidate = deepcopy(self.settings)
+        candidate['group_settings'].setdefault(session, {})['global_rules'] = updated['global_rules']
+        candidate['session_rules'].pop(session, None)
+        return normalize_settings(candidate)
 
     async def _run_db(self, function, *args):
         executor = getattr(self, "_db_executor", None)
@@ -338,7 +430,7 @@ class WordFilterPlugin(Star):
         raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
         if not isinstance(raw, Mapping):
             return
-        if raw.get("post_type") != "notice" or raw.get("notice_type") != "group_decrease":
+        if raw.get("post_type") != "notice" or raw.get("notice_type") not in {"group_decrease", "group_increase"}:
             return
         group_id = raw.get("group_id") or event.get_group_id()
         user_id = raw.get("user_id")
@@ -350,7 +442,20 @@ class WordFilterPlugin(Star):
             str(event.message_obj.self_id),
             str(group_id),
         )
-        policy = self.settings["session_mute_policies"].get(session)
+        if not hasattr(self, '_notice_events'):
+            self._notice_events = {}
+        self._notice_events[session] = event
+        if raw.get('notice_type') == 'group_increase':
+            key = (session, str(user_id))
+            async with self._member_mute_lock(key):
+                if self._mute_history is None:
+                    await self._run_db(self._ensure_mute_history)
+                await self._run_db(self._mute_history.cancel_leave_cleanup, *key)
+                task = getattr(self, '_leave_cleanup_tasks', {}).pop(key, None)
+                if task is not None:
+                    task.cancel()
+            return
+        policy = self._effective(session)["mute_policy"]
         if not policy or not policy["leave_cleanup_enabled"]:
             return
         member_id = str(user_id)
@@ -441,6 +546,17 @@ class WordFilterPlugin(Star):
 
     def _publish_settings(self, settings: dict) -> None:
         old_settings = self.settings
+        if any(old_settings.get(k) != settings.get(k) for k in ('bot_settings', 'group_settings')):
+            for session in list(self._matcher_cache):
+                try:
+                    changed = effective(old_settings, session=session) != effective(settings, session=session)
+                except ValueError:
+                    changed = True
+                if changed:
+                    self._matcher_cache.pop(session, None)
+            for buffer_key in list(getattr(self, '_split_buffers', {})):
+                if effective(old_settings, session=buffer_key[0]) != effective(settings, session=buffer_key[0]):
+                    self._split_buffers.pop(buffer_key, None)
         split_keys = ("normalize_enabled", "strip_spaces", "case_sensitive",
                       "split_guard_enabled", "split_window_seconds", "split_max_items",
                       "global_rules", "session_rules")
@@ -478,6 +594,19 @@ class WordFilterPlugin(Star):
         return matcher
 
     def _get_matcher(self, session_key: str) -> RuleMatcher:
+        if self.settings.get('bot_settings') or self.settings.get('group_settings'):
+            resolved = self._effective(session_key)
+            if resolved == effective(self.settings):
+                return self._get_global_matcher()
+            matcher = self._matcher_cache.get(session_key)
+            if matcher is None:
+                matcher = RuleMatcher(normalize_settings(self._effective(session_key)))
+                self._matcher_cache[session_key] = matcher
+                if len(self._matcher_cache) > MATCHER_CACHE_MAX_SIZE:
+                    self._matcher_cache.popitem(last=False)
+            else:
+                self._matcher_cache.move_to_end(session_key)
+            return matcher
         self._matcher_cache_accesses += 1
         session_rules = self.settings["session_rules"].get(session_key, [])
         if not session_rules:
@@ -518,12 +647,13 @@ class WordFilterPlugin(Star):
 
     async def _update_session_mute_policy(self, session_key: str, changes: dict) -> dict:
         async with self._settings_lock:
-            policies = dict(self.settings["session_mute_policies"])
-            current = policies.get(session_key, default_session_mute_policy())
-            policies[session_key] = {**current, **changes}
-            settings = normalize_settings({**self.settings, "session_mute_policies": policies})
+            candidate = deepcopy(self.settings)
+            group = candidate['group_settings'].setdefault(session_key, {})
+            group['mute_policy'] = {**group.get('mute_policy', {}), **changes}
+            candidate['session_mute_policies'].pop(session_key, None)
+            settings = normalize_settings(candidate)
             await self._save_settings_async(settings)
-            return settings["session_mute_policies"][session_key]
+            return self._effective(session_key)['mute_policy']
 
     @filter.llm_tool(name="configure_group_mute_policy")
     async def llm_configure_group_mute_policy(
@@ -546,7 +676,7 @@ class WordFilterPlugin(Star):
             self._event_platform_name(event), str(event.message_obj.self_id), str(group_id)
         )
         if action == "view":
-            policy = self.settings["session_mute_policies"].get(session_key, default_session_mute_policy())
+            policy = self._effective(session_key)["mute_policy"]
             return "本群禁言阶梯：" + json.dumps(policy, ensure_ascii=False)
         if action in {"enable", "disable"}:
             changes = {"enabled": action == "enable"}
@@ -593,7 +723,7 @@ class WordFilterPlugin(Star):
             rule_behavior = _llm_rule_behavior(behavior, mute_duration, reply)
             self._validate_action_change(None, rule_behavior, self._supports_onebot_actions(event))
             async with self._settings_lock:
-                settings = add_session_word(self.settings, session_key, word, rule_behavior)
+                settings = self._group_rule_edit(session_key, add_global_rule, word, "simple", rule_behavior)
                 await self._save_settings_async(settings)
                 behavior_info = _format_llm_rule_behavior(rule_behavior, settings)
         except ValueError as error:
@@ -656,26 +786,24 @@ class WordFilterPlugin(Star):
                 str(group_id),
             )
             async with self._settings_lock:
-                rules = self.settings["session_rules"].get(session_key, [])
+                rules = self._effective(session_key)["global_rules"]
                 rule = _find_llm_rule(
-                    rules, old_word, "simple", self.settings["case_sensitive"],
-                    self.settings["normalize_enabled"], self.settings["strip_spaces"],
+                    rules, old_word, "simple", self._effective(session_key)["case_sensitive"],
+                    self._effective(session_key)["normalize_enabled"], self._effective(session_key)["strip_spaces"],
                 )
                 updated_behavior = _updated_llm_behavior(
                     rule, behavior, mute_duration, reply
                 )
-                current_behavior = rule.get("behavior", self.settings["behavior"])
-                next_behavior = updated_behavior or self.settings["behavior"]
+                current_behavior = rule.get("behavior", self._effective(session_key)["behavior"])
+                next_behavior = updated_behavior or self._effective(session_key)["behavior"]
                 self._validate_action_change(
                     current_behavior, next_behavior, self._supports_onebot_actions(event)
                 )
-                settings = update_rule(
-                    self.settings, rule["id"], new_word, "simple", updated_behavior
-                )
+                settings = self._group_rule_edit(session_key, update_rule, rule["id"], new_word, "simple", updated_behavior)
                 await self._save_settings_async(settings)
                 updated_rule = next(
                     item
-                    for item in settings["session_rules"][session_key]
+                    for item in settings["group_settings"][session_key]["global_rules"]
                     if item["id"] == rule["id"]
                 )
                 behavior_info = _format_rule_behavior(updated_rule)
@@ -780,9 +908,9 @@ class WordFilterPlugin(Star):
         self, event, rule: dict, entries: list[dict]
     ) -> None:
         behavior = rule.get("behavior", {})
-        mode = behavior.get("mode", self.settings["behavior"]["mode"])
+        mode = behavior.get("mode", self._event_settings(event)["behavior"]["mode"])
         mute_duration = behavior.get(
-            "mute_duration", self.settings["behavior"]["mute_duration"]
+            "mute_duration", self._event_settings(event)["behavior"]["mute_duration"]
         )
         if mode not in ONEBOT_ACTION_MODES:
             return
@@ -831,7 +959,7 @@ class WordFilterPlugin(Star):
         user_id = event.get_sender_id()
         message_id = getattr(event.message_obj, "message_id", None)
         if mute_duration is None:
-            mute_duration = self.settings["behavior"]["mute_duration"]
+            mute_duration = self._event_settings(event)["behavior"]["mute_duration"]
         actions = {
             "recall": [("撤回", "delete_msg", {"message_id": message_id})],
             "mute": [
@@ -937,6 +1065,33 @@ class WordFilterPlugin(Star):
                     async with self._member_mute_lock(key):
                         if self._mute_history is None:
                             await self._run_db(self._ensure_mute_history)
+                        policy = self._effective(session)['mute_policy']
+                        if not policy['leave_cleanup_enabled']:
+                            await self._run_db(self._mute_history.cancel_leave_cleanup, session, user_id)
+                            return
+                        event = getattr(self, '_notice_events', {}).get(session)
+                        bot = getattr(event, 'bot', None)
+                        if bot is None:
+                            _, bot_id, _ = json.loads(session)
+                            manager = getattr(getattr(self, 'context', None), 'platform_manager', None)
+                            for instance in getattr(manager, 'get_insts', lambda: [])() or []:
+                                client = getattr(instance, 'get_client', lambda: None)()
+                                if str(getattr(client, 'self_id', '')) == bot_id:
+                                    bot = client
+                                    break
+                        call = getattr(bot, 'call_action', None) or getattr(getattr(bot, 'api', None), 'call_action', None)
+                        if not callable(call):
+                            raise RuntimeError('无法查询群成员，暂不清理')
+                        response = await call('get_group_member_list', group_id=json.loads(session)[2])
+                        if isinstance(response, dict):
+                            if response.get('status', 'ok') not in {'ok', 'success'} or response.get('retcode', 0) != 0:
+                                raise RuntimeError('查询群成员失败，暂不清理')
+                            response = response.get('data')
+                        if not isinstance(response, list) or any(not isinstance(member, dict) or 'user_id' not in member for member in response):
+                            raise RuntimeError('群成员响应无效，暂不清理')
+                        if any(str(member['user_id']) == user_id for member in response):
+                            await self._run_db(self._mute_history.cancel_leave_cleanup, session, user_id)
+                            return
                         await self._run_db(
                             self._mute_history.cleanup_member_if_due,
                             session,
@@ -944,7 +1099,7 @@ class WordFilterPlugin(Star):
                             time(),
                         )
                     return
-                except (OSError, sqlite3.Error) as error:
+                except Exception as error:
                     logger.warning(
                         f"清理退群成员禁言计数失败，将在 60 秒后重试：{str(error)[:300]}"
                     )
@@ -962,7 +1117,7 @@ class WordFilterPlugin(Star):
         )
         user_id = str(params["user_id"])
         async with self._member_mute_lock((session, user_id)):
-            policy = self.settings["session_mute_policies"].get(session)
+            policy = self._effective(session)["mute_policy"]
             if not policy or not policy["enabled"]:
                 await self._call_group_action(event, "set_group_ban", **params)
                 return
@@ -1039,7 +1194,7 @@ class WordFilterPlugin(Star):
                 return CommandResult(usage, False)
             action = parts[1]
             if action == "查看" and len(parts) == 2:
-                policy = self.settings["session_mute_policies"].get(session_key, default_session_mute_policy())
+                policy = self._effective(session_key)["mute_policy"]
                 return CommandResult("本群禁言阶梯：" + json.dumps(policy, ensure_ascii=False), True)
             if action in {"开启", "关闭"} and len(parts) == 2:
                 changes = {"enabled": action == "开启"}
@@ -1066,7 +1221,7 @@ class WordFilterPlugin(Star):
                     return CommandResult("用法：/屏蔽词 列表", False)
                 words = [
                     rule["pattern"] + _format_rule_behavior(rule)
-                    for rule in self.settings["session_rules"].get(session_key, [])
+                    for rule in self._effective(session_key)["global_rules"] if rule["type"] == "simple"
                 ]
                 return CommandResult("本群会话屏蔽词：" + ("、".join(words) if words else "暂无"), True)
             if action not in {"添加", "删除"}:
@@ -1087,11 +1242,9 @@ class WordFilterPlugin(Star):
                     )
                 async with self._settings_lock:
                     settings = (
-                        add_session_word(
-                            self.settings, session_key, pattern, rule_behavior
-                        )
+                        self._group_rule_edit(session_key, add_global_rule, pattern, "simple", rule_behavior)
                         if action == "添加"
-                        else remove_session_word(self.settings, session_key, pattern)
+                        else self._group_rule_edit(session_key, remove_global_rule, pattern, "simple")
                     )
                     await self._save_settings_async(settings)
             except ValueError as error:
@@ -1388,11 +1541,12 @@ class WordFilterPlugin(Star):
             str(event.message_obj.self_id),
             str(group_id),
         )
+        settings = self._effective(session_key)
         get_sender_id = getattr(event, "get_sender_id", None)
         sender_id = get_sender_id() if callable(get_sender_id) else None
         if (
-            str(group_id) in self._whitelist_groups
-            or (sender_id is not None and str(sender_id) in self._whitelist_users)
+            str(group_id) in settings["whitelist_groups"]
+            or (sender_id is not None and str(sender_id) in settings["whitelist_users"])
         ):
             self._clear_split_buffer(session_key, sender_id)
             return
@@ -1414,13 +1568,15 @@ class WordFilterPlugin(Star):
             yield event.plain_result(command_result.reply)
             return
 
+        settings = self._effective(session_key)
         matcher = self._get_matcher(session_key)
         normalized_text = (
             matcher.normalize_message(message_text)
-            if self.settings["split_guard_enabled"] and sender_id is not None
+            if settings["split_guard_enabled"] and sender_id is not None
             else None
         )
-        matching_settings = self.settings
+        matching_root = self.settings
+        matching_settings = settings
         result = await self._match_message(matcher, message_text, normalized_text)
         for pattern in result.timed_out_patterns:
             if pattern not in self._timed_out_patterns:
@@ -1455,13 +1611,13 @@ class WordFilterPlugin(Star):
             return
 
         if (
-            self.settings is matching_settings
-            and self.settings["split_guard_enabled"]
+            self.settings is matching_root
+            and settings["split_guard_enabled"]
             and sender_id is not None
             and not is_self_message
         ):
             now = monotonic()
-            window_seconds = self.settings["split_window_seconds"]
+            window_seconds = settings["split_window_seconds"]
             self._prune_split_buffers(now, window_seconds)
             buffer_key = (session_key, str(sender_id))
             buffers = self._split_buffers
@@ -1480,7 +1636,7 @@ class WordFilterPlugin(Star):
                     "timestamp": now,
                 }
             )
-            while len(entries) > self.settings["split_max_items"]:
+            while len(entries) > settings["split_max_items"]:
                 entries.popleft()
             buffers[buffer_key] = entries
             buffers.move_to_end(buffer_key)
@@ -1506,10 +1662,10 @@ class WordFilterPlugin(Star):
                         event, cross_rule, matched_entries
                     )
                     behavior = cross_rule.get("behavior", {})
-                    mode = behavior.get("mode", self.settings["behavior"]["mode"])
+                    mode = behavior.get("mode", settings["behavior"]["mode"])
                     if mode == "reply":
                         yield event.plain_result(
-                            behavior.get("reply", self.settings["behavior"]["reply"])
+                            behavior.get("reply", settings["behavior"]["reply"])
                         )
                     return
 

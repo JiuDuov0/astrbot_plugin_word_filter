@@ -68,7 +68,7 @@ def normalize_settings(payload: object) -> dict:
         "global_rules", "session_rules", "case_sensitive", "use_ac_automaton",
         "regex_timeout_ms", "behavior", "normalize_enabled", "strip_spaces",
         "split_guard_enabled", "split_window_seconds", "split_max_items",
-        "whitelist_groups", "whitelist_users", "mute_policy", "session_mute_policies",
+        "whitelist_groups", "whitelist_users", "mute_policy", "session_mute_policies", "bot_settings", "group_settings",
     }
     if any(key not in allowed_fields for key in payload):
         raise ValueError("设置包含不支持的字段")
@@ -221,7 +221,7 @@ def normalize_settings(payload: object) -> dict:
     ):
         raise ValueError("禁言时长必须是 1 到 2592000 秒之间的整数")
 
-    return {
+    result = {
         "global_rules": normalized_global,
         "session_rules": normalized_sessions,
         "case_sensitive": case_sensitive,
@@ -242,6 +242,16 @@ def normalize_settings(payload: object) -> dict:
             "mute_duration": mute_duration,
         },
     }
+
+    if 'bot_settings' in payload or 'group_settings' in payload:
+        try:
+            from .scoped_settings import normalize_scopes
+        except ImportError:
+            from scoped_settings import normalize_scopes
+        return normalize_scopes(result, payload.get('bot_settings', {}), payload.get('group_settings', {}), normalize_settings)
+    result['bot_settings'] = {}
+    result['group_settings'] = {}
+    return result
 
 
 def default_session_mute_policy() -> dict:

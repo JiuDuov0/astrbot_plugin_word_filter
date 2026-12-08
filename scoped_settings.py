@@ -1,0 +1,98 @@
+"""Three-level configuration. Missing keys inherit; explicit empty values override."""
+from copy import deepcopy
+import json
+
+FIELDS = {'global_rules', 'case_sensitive', 'use_ac_automaton', 'regex_timeout_ms',
+          'normalize_enabled', 'strip_spaces', 'split_guard_enabled',
+          'split_window_seconds', 'split_max_items', 'whitelist_groups',
+          'whitelist_users', 'behavior', 'mute_policy'}
+NESTED = {'behavior', 'mute_policy'}
+
+
+def scope_key(platform, bot_id, group_id=None):
+    parts = [platform, bot_id] + ([group_id] if group_id is not None else [])
+    if any(not isinstance(x, str) or not x.strip() or x != x.strip() for x in parts):
+        raise ValueError('平台、机器人和群标识不能为空或含首尾空格')
+    result = json.dumps(parts, ensure_ascii=False, separators=(',', ':'))
+    if len(result) > 512:
+        raise ValueError('作用域标识过长')
+    return result
+
+
+def parse_key(key, length):
+    try:
+        parts = json.loads(key)
+        if not isinstance(parts, list) or len(parts) != length or scope_key(*parts) != key:
+            raise ValueError()
+        return parts
+    except (ValueError, TypeError):
+        raise ValueError('作用域标识无效') from None
+
+
+def merge(base, patch):
+    result = deepcopy(base)
+    for key, value in patch.items():
+        if key in NESTED:
+            result[key] = {**result.get(key, {}), **deepcopy(value)}
+        else:
+            result[key] = deepcopy(value)
+    return result
+
+
+def effective(settings, session=None, bot=None):
+    result = {key: deepcopy(settings[key]) for key in FIELDS}
+    if session is not None:
+        parts = parse_key(session, 3)
+        bot = scope_key(*parts[:2])
+    if bot is not None:
+        result = merge(result, settings.get('bot_settings', {}).get(bot, {}))
+    if session is not None:
+        result = merge(result, settings.get('group_settings', {}).get(session, {}))
+        # Internal legacy containers remain accepted for old callers/importers.
+        if session in settings.get('session_rules', {}) and 'global_rules' not in settings.get('group_settings', {}).get(session, {}):
+            result['global_rules'] += deepcopy(settings['session_rules'][session])
+        if session in settings.get('session_mute_policies', {}):
+            result['mute_policy'] = merge({'mute_policy': result['mute_policy']}, {'mute_policy': settings['session_mute_policies'][session]})['mute_policy']
+    result['session_rules'] = {}
+    result['session_mute_policies'] = {}
+    return result
+
+
+def normalize_scopes(settings, bots, groups, normalize):
+    if not isinstance(bots, dict) or not isinstance(groups, dict) or len(bots) + len(groups) > 10000:
+        raise ValueError('机器人和群配置必须是对象，合计最多 10000 项')
+    settings['bot_settings'] = {}
+    settings['group_settings'] = {}
+    for name, patches, length in [('bot_settings', bots, 2), ('group_settings', groups, 3)]:
+        for key, patch in patches.items():
+            parts = parse_key(key, length)
+            if not isinstance(patch, dict) or set(patch) - FIELDS:
+                raise ValueError('独立配置含不支持的字段')
+            for field in NESTED & patch.keys():
+                if not isinstance(patch[field], dict):
+                    raise ValueError('行为和禁言策略必须是对象')
+                allowed = set(settings[field])
+                if set(patch[field]) - allowed:
+                    raise ValueError('行为或禁言策略包含未知字段')
+            base = effective(settings, bot=scope_key(*parts[:2]))
+            checked = normalize(merge(base, patch))
+            normalized_patch = {}
+            for field in patch:
+                normalized_patch[field] = ({sub: checked[field][sub] for sub in patch[field]}
+                                           if field in NESTED else checked[field])
+            settings[name][key] = normalized_patch
+    # Validate descendants after parent changes, including inherited reply text.
+    for key in groups:
+        normalize(effective(settings, session=key))
+    return settings
+
+
+def import_legacy(payload, normalize):
+    old = normalize(payload)
+    groups = deepcopy(old.get('group_settings', {}))
+    for session, rules in old['session_rules'].items():
+        combined = deepcopy(old['global_rules'] + rules)
+        groups.setdefault(session, {})['global_rules'] = combined
+    for session, policy in old['session_mute_policies'].items():
+        groups.setdefault(session, {})['mute_policy'] = policy
+    return normalize({**old, 'session_rules': {}, 'session_mute_policies': {}, 'group_settings': groups})

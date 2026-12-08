@@ -5,17 +5,11 @@ from contextlib import closing
 from pathlib import Path
 
 from .word_filter import normalize_settings
+from .scoped_settings import import_legacy
 
-CURRENT_SCHEMA_VERSION = 2
-
-
-def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
-    connection.execute(
-        "INSERT INTO settings (key, value) VALUES ('session_mute_policies', '{}')"
-    )
-
-
-MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {1: _migrate_v1_to_v2}
+CURRENT_SCHEMA_VERSION = 3
+# Development SQLite schemas intentionally unsupported; only legacy JSON is imported.
+MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {}
 
 
 class SettingsStore:
@@ -140,7 +134,7 @@ class SettingsStore:
                 imported = legacy_path.exists()
                 if imported:
                     with legacy_path.open("r", encoding="utf-8-sig") as source:
-                        settings = normalize_settings(json.load(source))
+                        settings = import_legacy(json.load(source), normalize_settings)
                 else:
                     settings = normalize_settings({})
                 self._write(connection, settings)

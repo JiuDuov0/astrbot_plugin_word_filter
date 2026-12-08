@@ -23,6 +23,10 @@ class MuteHistory:
                 "PRIMARY KEY (session, user_id))"
             )
 
+    def cancel_leave_cleanup(self, session, user_id):
+        with self._lock, self._connection:
+            self._connection.execute('DELETE FROM mute_leave_cleanups WHERE session=? AND user_id=?', (session, user_id))
+
     def count(self, session: str, user_id: str, since: float = 0) -> int:
         with self._lock:
             return self._connection.execute(

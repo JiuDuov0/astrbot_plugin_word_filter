@@ -66,7 +66,7 @@ class MutePolicyTests(unittest.IsolatedAsyncioTestCase):
             call("set_group_ban", group_id="group", user_id="user", duration=99),
             call("set_group_kick", group_id="group", user_id="user"),
         ])
-        self.assertTrue((Path(self.temp.name) / self.module.PLUGIN_NAME / "mute_history.sqlite3").is_file())
+        self.assertTrue((Path(self.temp.name) / self.module.PLUGIN_NAME / "scoped_word_filter.sqlite3").is_file())
 
     async def test_window_counts_boundary_and_failed_ban(self):
         self.configure({"enabled": True, "kick_count": 2, "kick_days": 1})
@@ -136,9 +136,9 @@ class MutePolicyTests(unittest.IsolatedAsyncioTestCase):
                        behavior={"mode": "mute", "mute_duration": 15},
                        global_rules=[{"type": "simple", "pattern": "global"}])
         await self.hit("global")
-        self.plugin.settings["session_mute_policies"][self.session]["enabled"] = False
+        self.plugin._effective(self.session)["mute_policy"]["enabled"] = False
         await self.hit("global")
-        self.plugin.settings["session_mute_policies"][self.session]["enabled"] = True
+        self.plugin._effective(self.session)["mute_policy"]["enabled"] = True
         await self.hit("global")
         self.assertEqual([item.kwargs["duration"] for item in self.bot.call_action.await_args_list], [15, 15, 99])
         self.assertEqual(self.plugin._mute_history.count(self.session, "user"), 2)
@@ -148,7 +148,7 @@ class MutePolicyTests(unittest.IsolatedAsyncioTestCase):
         async with self.plugin._member_mute_lock((self.session, "user")):
             task = asyncio.create_task(self.hit("global"))
             await asyncio.sleep(0)
-            self.plugin.settings["session_mute_policies"][self.session]["enabled"] = False
+            self.plugin._effective(self.session)["mute_policy"]["enabled"] = False
         await task
         self.bot.call_action.assert_awaited_once_with("set_group_ban", group_id="group", user_id="user", duration=10)
         self.assertIsNone(self.plugin._mute_history)
@@ -197,7 +197,10 @@ class MutePolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history.count(other_session, "user"), 1)
 
     async def test_leave_cleanup_runs_when_due_and_survives_restart(self):
-        self.configure({"enabled": True})
+        self.configure({"enabled": True, "leave_cleanup_enabled": True})
+        event = self.event("")
+        event.bot = types.SimpleNamespace(call_action=AsyncMock(return_value=[]))
+        self.plugin._notice_events = {self.session: event}
         history = self.plugin._mute_history
         await self.plugin._run_db(self.plugin._ensure_mute_history)
         history = self.plugin._mute_history
@@ -241,18 +244,18 @@ class MutePolicyTests(unittest.IsolatedAsyncioTestCase):
         payload = {"platform": "aiocqhttp", "bot_id": "bot", "group_id": "group", "policy": policy}
         self.module.request.json = AsyncMock(return_value=payload)
         result = await self.plugin.save_session_mute_policy()
-        self.assertEqual(result["settings"]["session_mute_policies"][self.session], policy)
-        self.assertEqual(self.plugin._read_settings()["session_mute_policies"][self.session], policy)
+        self.assertEqual(self.module.effective(result["settings"], session=self.session)["mute_policy"], policy)
+        self.assertEqual(self.module.effective(self.plugin._read_settings(), session=self.session)["mute_policy"], policy)
         self.module.request.json.return_value = {**payload, "policy": {"kick_count": -1}}
         self.assertEqual((await self.plugin.save_session_mute_policy())["status"], 400)
-        self.assertEqual(self.plugin._read_settings()["session_mute_policies"][self.session], policy)
+        self.assertEqual(self.module.effective(self.plugin._read_settings(), session=self.session)["mute_policy"], policy)
         self.module.request.json.return_value = {**payload, "platform": "discord"}
         self.assertEqual((await self.plugin.save_session_mute_policy())["status"], 400)
-        self.assertEqual(self.plugin._read_settings()["session_mute_policies"][self.session], policy)
+        self.assertEqual(self.module.effective(self.plugin._read_settings(), session=self.session)["mute_policy"], policy)
         self.plugin._seen_platforms.clear()
         self.module.request.json.return_value = payload
         self.assertEqual((await self.plugin.save_session_mute_policy())["status"], 400)
-        self.assertEqual(self.plugin._read_settings()["session_mute_policies"][self.session], policy)
+        self.assertEqual(self.module.effective(self.plugin._read_settings(), session=self.session)["mute_policy"], policy)
 
     async def test_group_policy_isolation_and_default_disabled(self):
         self.configure({"enabled": True, "tiers": [{"count": 1, "duration": 99}]})
@@ -274,7 +277,7 @@ class MutePolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result), 1)
         self.assertIn("已保存本群禁言阶梯", result[0])
         event.stop_event.assert_called_once()
-        self.assertTrue(self.plugin._read_settings()["session_mute_policies"][self.session]["enabled"])
+        self.assertTrue(self.module.effective(self.plugin._read_settings(), session=self.session)["mute_policy"]["enabled"])
 
     async def test_group_command_enables_defaults_updates_and_disables(self):
         owner = FakeEvent("owner")
@@ -284,23 +287,23 @@ class MutePolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.settings["session_mute_policies"], {})
         opened = await self.plugin._process_group_command(owner, "/禁言阶梯 开启", self.session)
         self.assertTrue(opened.succeeded)
-        policy = self.plugin.settings["session_mute_policies"][self.session]
+        policy = self.plugin._effective(self.session)["mute_policy"]
         self.assertTrue(policy["enabled"])
-        self.assertEqual(policy["tiers"], [{"count": 2, "duration": 1200}, {"count": 3, "duration": 3600}])
+        self.assertEqual(policy["tiers"], [])  # inherits global tiers rather than injecting defaults
         changed = await self.plugin._process_group_command(
             owner, '/禁言阶梯 修改 {"kick_count": 4, "leave_cleanup_enabled": true}', self.session
         )
         self.assertTrue(changed.succeeded)
-        policy = self.plugin.settings["session_mute_policies"][self.session]
+        policy = self.plugin._effective(self.session)["mute_policy"]
         self.assertEqual(policy["kick_count"], 4)
         self.assertTrue(policy["leave_cleanup_enabled"])
         invalid = await self.plugin._process_group_command(owner, '/禁言阶梯 修改 {"kick_count": -1}', self.session)
         self.assertFalse(invalid.succeeded)
-        self.assertEqual(self.plugin.settings["session_mute_policies"][self.session], policy)
+        self.assertEqual(self.plugin._effective(self.session)["mute_policy"], policy)
         closed = await self.plugin._process_group_command(owner, "/禁言阶梯 关闭", self.session)
         self.assertTrue(closed.succeeded)
-        self.assertFalse(self.plugin._read_settings()["session_mute_policies"][self.session]["enabled"])
-        self.assertEqual(self.plugin._read_settings()["session_mute_policies"][self.session]["kick_count"], 4)
+        self.assertFalse(self.module.effective(self.plugin._read_settings(), session=self.session)["mute_policy"]["enabled"])
+        self.assertEqual(self.module.effective(self.plugin._read_settings(), session=self.session)["mute_policy"]["kick_count"], 4)
 
     async def test_llm_policy_permissions_updates_and_platform(self):
         member = FakeEvent("member")
@@ -311,10 +314,10 @@ class MutePolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已保存", await self.plugin.llm_configure_group_mute_policy(
             astr_admin, "update", '{"kick_days": 3}'
         ))
-        self.assertEqual(self.plugin.settings["session_mute_policies"][self.session]["kick_days"], 3)
+        self.assertEqual(self.plugin._effective(self.session)["mute_policy"]["kick_days"], 3)
         self.assertIn("本群禁言阶梯", await self.plugin.llm_configure_group_mute_policy(admin, "view"))
         self.assertIn("已保存", await self.plugin.llm_configure_group_mute_policy(admin, "disable"))
-        self.assertFalse(self.plugin.settings["session_mute_policies"][self.session]["enabled"])
+        self.assertFalse(self.plugin._effective(self.session)["mute_policy"]["enabled"])
         admin.get_platform_name = lambda: "discord"
         self.assertIn("仅支持 aiocqhttp", await self.plugin.llm_configure_group_mute_policy(admin, "enable"))
         admin.group = ""

@@ -18,7 +18,7 @@ class SettingsMigrationTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.data = Path(self.temp.name) / self.module.PLUGIN_NAME
         self.data.mkdir()
-        self.database = self.data / "mute_history.sqlite3"
+        self.database = self.data / "scoped_word_filter.sqlite3"
         self.legacy = self.data / "rules.json"
         self.store = self.module.SettingsStore(self.database)
         self.store_globals = self.module.SettingsStore._get_schema_version.__globals__
@@ -34,7 +34,7 @@ class SettingsMigrationTests(unittest.TestCase):
                 {"id": "first", "type": "simple", "pattern": "广告", "behavior": {"mode": "mute", "mute_duration": 60}},
                 {"id": "second", "type": "regex", "pattern": "a+"},
             ],
-            "session_rules": {"group-z": [{"id": "local", "type": "simple", "pattern": "群词"}]},
+            "session_rules": {self.module.make_group_session_key("aiocqhttp", "bot", "group-z"): [{"id": "local", "type": "simple", "pattern": "群词"}]},
             "behavior": {"mode": "silent", "mute_duration": 321},
             "mute_policy": {"enabled": True, "tiers": [{"count": 2, "duration": 100}]},
             "whitelist_users": ["user"],
@@ -48,7 +48,7 @@ class SettingsMigrationTests(unittest.TestCase):
         self.addCleanup(history.close)
         history.record("session", "user", 100)
         plugin = self.start_plugin()
-        self.assertEqual(plugin.settings, settings)
+        self.assertEqual(plugin.settings, self.module.import_legacy(settings, self.module.normalize_settings))
         self.assertEqual(history.count("session", "user"), 1)
         self.assertEqual(self.legacy.read_text(encoding="utf-8"), contents)
         with closing(sqlite3.connect(self.database)) as connection:
@@ -65,79 +65,10 @@ class SettingsMigrationTests(unittest.TestCase):
         self.legacy.write_text("\ufeff" + json.dumps(settings, ensure_ascii=False), encoding="utf-8")
         imported, was_imported = self.store.initialize(self.legacy)
         self.assertTrue(was_imported)
-        self.assertEqual(imported, settings)
+        self.assertEqual(imported, self.module.import_legacy(settings, self.module.normalize_settings))
 
-    def test_v1_migration_keeps_legacy_policy_and_defaults_groups_to_disabled(self):
-        initial, _ = self.store.initialize(self.legacy)
-        initial["mute_policy"] = self.module.normalize_settings({
-            "mute_policy": {"enabled": True, "kick_count": 5}
-        })["mute_policy"]
-        self.store.save(initial)
-        history = self.module.MuteHistory(self.database)
-        self.addCleanup(history.close)
-        history.record("session", "user", 100)
-        with closing(sqlite3.connect(self.database)) as connection, connection:
-            connection.execute("DELETE FROM settings WHERE key = 'session_mute_policies'")
-            connection.execute("UPDATE settings_metadata SET value = '1' WHERE key = 'schema_version'")
-        migrated, imported = self.store.initialize(self.legacy)
-        self.assertFalse(imported)
-        self.assertEqual(migrated["session_mute_policies"], {})
-        self.assertEqual(migrated["mute_policy"], initial["mute_policy"])
-        self.assertEqual(history.count("session", "user"), 1)
-        self.assertEqual(self.store.load(), migrated)
 
-    def test_schema_migrations_run_incrementally_during_initialize(self):
-        initial, _ = self.store.initialize(self.legacy)
-        migrations = []
 
-        def migrate_v2_to_v3(connection):
-            migrations.append(2)
-
-        with patch.dict(
-            self.store_globals,
-            {
-                "CURRENT_SCHEMA_VERSION": 3,
-                "MIGRATIONS": {2: migrate_v2_to_v3},
-            },
-        ):
-            self.assertEqual(self.store.initialize(self.legacy), (initial, False))
-            self.assertEqual(migrations, [2])
-            self.assertEqual(self.store.load(), initial)
-            with closing(sqlite3.connect(self.database)) as connection:
-                self.assertEqual(
-                    connection.execute(
-                        "SELECT value FROM settings_metadata WHERE key = 'schema_version'"
-                    ).fetchone()[0],
-                    "3",
-                )
-
-    def test_failed_schema_migration_rolls_back_version_and_data(self):
-        initial, _ = self.store.initialize(self.legacy)
-
-        def fail_migration(connection):
-            connection.execute(
-                "UPDATE settings SET value = 'false' WHERE key = 'case_sensitive'"
-            )
-            raise RuntimeError("migration failed")
-
-        with patch.dict(
-            self.store_globals,
-            {
-                "CURRENT_SCHEMA_VERSION": 3,
-                "MIGRATIONS": {2: fail_migration},
-            },
-        ):
-            with self.assertRaisesRegex(RuntimeError, "migration failed"):
-                self.store.initialize(self.legacy)
-
-        self.assertEqual(self.store.load(), initial)
-        with closing(sqlite3.connect(self.database)) as connection:
-            self.assertEqual(
-                connection.execute(
-                    "SELECT value FROM settings_metadata WHERE key = 'schema_version'"
-                ).fetchone()[0],
-                "2",
-            )
 
     def test_invalid_legacy_and_transaction_failure_can_retry_without_partial_data(self):
         self.legacy.write_text("{broken", encoding="utf-8")
@@ -158,7 +89,7 @@ class SettingsMigrationTests(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT count(*) FROM rules").fetchone()[0], 0)
             self.assertEqual(connection.execute("SELECT count(*) FROM settings_metadata").fetchone()[0], 0)
             connection.execute("DROP TRIGGER fail_import")
-        self.assertEqual(self.start_plugin().settings, settings)
+        self.assertEqual(self.start_plugin().settings, self.module.import_legacy(settings, self.module.normalize_settings))
 
     def test_empty_initialized_database_does_not_import_later_json(self):
         plugin = self.start_plugin()

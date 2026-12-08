@@ -145,10 +145,15 @@
         <p class="hint">命中后始终先静默拦截，再尝试执行所选操作。管理操作目前通过 OneBot action 接口执行；操作失败只在 AstrBot 控制台记录一次，不会向群内发送错误提示。</p>
       </section>
 
-      <section class="card">
-        <h2>禁言计数与阶梯处罚</h2>
+      <section class="card" id="mute-policy-section" hidden>
+        <h2>群级禁言计数与阶梯处罚</h2>
+        <p class="hint">每个群单独配置。仅成功禁言计数；关闭期间不计数。可选择已有规则群或仅配置了禁言策略的群，也可手动填写机器人和群号。</p>
+        <label class="field"><span>选择群会话（可选）</span><select id="mute-policy-session-select"><option value="">手动填写</option></select></label>
+        <div class="form-grid">
+          <label class="field"><span>机器人 ID</span><input id="mute-policy-bot" placeholder="接收消息的机器人账号" /></label>
+          <label class="field"><span>群号</span><input id="mute-policy-group" placeholder="目标群号" /></label>
+        </div>
         <label class="field"><span><input id="mute-policy-enabled" type="checkbox" style="width:auto" /> 启用禁言计数和阶梯处罚</span></label>
-        <p class="hint">同一群内同一成员命中的全局规则、群规则和拆条规则共享计数，其他群独立；仅成功禁言计数。关闭期间不计数。</p>
         <label class="field">
           <span>禁言阶梯（每行：次数:秒数）</span>
           <textarea id="mute-tiers" placeholder="2:1200&#10;3:3600"></textarea>
@@ -163,6 +168,15 @@
           <input id="mute-kick-days" type="number" min="0" max="36500" step="1" value="0" />
           <span class="hint">填写天数时按最近相应天数内成功禁言次数判断，达到阈值后尝试踢出。</span>
         </label>
+        <div id="mute-leave-cleanup-field" hidden>
+          <label class="field"><span><input id="mute-leave-cleanup-enabled" type="checkbox" style="width:auto" /> 启用成员退群后自动清理禁言计数</span></label>
+          <label class="field">
+            <span>退群后清理时间（小时）</span>
+            <input id="mute-leave-cleanup-hours" type="number" min="1" max="87600" step="1" value="24" />
+            <span class="hint">成员退群或被移出群聊后，延迟指定时间清除其在该群的全部禁言次数；支持 1–87600 小时。</span>
+          </label>
+        </div>
+        <div class="form-actions"><button id="mute-policy-save" class="primary" type="button">保存此群禁言策略</button><span id="mute-policy-status" class="hint" role="status" aria-live="polite"></span></div>
       </section>
 
       <div class="actions">

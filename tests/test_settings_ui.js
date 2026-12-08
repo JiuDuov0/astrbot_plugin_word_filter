@@ -32,8 +32,8 @@ const behaviorControl = (behavior, index) => control(behavior.children[index]);
 let setupSequence = 0;
 
 async function setup(count = 11, supportsActions = true) {
-  const ids = ["status", "behavior", "mute-duration-field", "action-platform-status", "use-ac", "case-sensitive", "normalize-enabled", "strip-spaces", "split-guard-enabled", "split-window-seconds", "split-max-items", "whitelist-groups", "whitelist-users", "regex-timeout", "reply", "mute-duration", "save", "get-source", "session-select", "session-platform", "session-bot", "session-group", "global-add-type"];
-  ids.push("mute-policy-enabled", "mute-tiers", "mute-kick-count", "mute-kick-days");
+  const ids = ["status", "behavior", "mute-duration-field", "action-platform-status", "use-ac", "case-sensitive", "normalize-enabled", "strip-spaces", "split-guard-enabled", "split-window-seconds", "split-max-items", "whitelist-groups", "whitelist-users", "regex-timeout", "reply", "mute-duration", "save", "get-source", "session-select", "session-platform", "session-bot", "session-group", "global-add-type", "mute-policy-section", "mute-policy-session-select", "mute-policy-bot", "mute-policy-group", "mute-policy-save", "mute-policy-status"];
+  ids.push("mute-policy-enabled", "mute-tiers", "mute-kick-count", "mute-kick-days", "mute-leave-cleanup-field", "mute-leave-cleanup-enabled", "mute-leave-cleanup-hours");
   for (const scope of ["global", "session"]) {
     for (const suffix of ["rules", "add-form", "add", "add-pattern", "add-status", "add-behavior", "prev", "next", "page", "list-status"]) ids.push(`${scope}-${suffix}`);
   }
@@ -50,6 +50,18 @@ async function setup(count = 11, supportsActions = true) {
   const settings = {
     global_rules: Array.from({ length: count }, (_, i) => ({ id: `g${i}`, type: "simple", pattern: `global-${i}`, behavior: { mode: "silent" } })),
     session_rules: count ? { [sessionKey]: Array.from({ length: count }, (_, i) => ({ id: `s${i}`, type: "simple", pattern: `session-${i}`, behavior: { mode: "silent" } })) } : {},
+    session_mute_policies: {
+      [sessionKey]: {
+        enabled: false,
+        tiers: [{ count: 2, duration: 1200 }, { count: 3, duration: 3600 }],
+        kick_count: 0, kick_days: 0, leave_cleanup_enabled: false, leave_cleanup_hours: 24,
+      },
+      [JSON.stringify(["aiocqhttp", "bot-2", "group-2"])]: {
+        enabled: true,
+        tiers: [{ count: 5, duration: 900 }],
+        kick_count: 6, kick_days: 7, leave_cleanup_enabled: true, leave_cleanup_hours: 48,
+      },
+    },
     use_ac_automaton: false,
     case_sensitive: false,
     normalize_enabled: true,
@@ -101,6 +113,11 @@ async function setup(count = 11, supportsActions = true) {
           const [list, index] = findRule(payload.id);
           list.splice(index, 1);
           for (const [key, rules] of Object.entries(settings.session_rules)) if (!rules.length) delete settings.session_rules[key];
+          return { saved: true, settings: clone(settings) };
+        }
+        if (route === "rules/mute-policy") {
+          const key = JSON.stringify([payload.platform, payload.bot_id, payload.group_id]);
+          settings.session_mute_policies[key] = clone(payload.policy);
           return { saved: true, settings: clone(settings) };
         }
         if (route === "rules/save") return { saved: true, settings: clone(settings) };
@@ -268,30 +285,165 @@ test("normalization and split-detection options load and save", async () => {
   );
 });
 
-test("mute policy loads, saves tiers and rejects malformed rows", async () => {
-  const { elements: e, calls } = await setup(0);
+test("per-group mute policy loads, saves tiers and rejects malformed rows", async () => {
+  const { elements: e, calls, sessionKey } = await setup(0);
+  assert.equal(e["mute-policy-section"].hidden, false);
+  assert.equal(e["mute-leave-cleanup-field"].hidden, false);
+  e["mute-policy-session-select"].value = sessionKey;
+  await e["mute-policy-session-select"].dispatch("change");
+  assert.equal(e["mute-policy-bot"].value, "bot");
+  assert.equal(e["mute-policy-group"].value, "group");
   assert.equal(e["mute-policy-enabled"].checked, false);
+  assert.equal(e["mute-tiers"].value, "2:1200\n3:3600");
   assert.equal(e["mute-kick-count"].value, 0);
+  assert.equal(e["mute-leave-cleanup-enabled"].checked, false);
+  assert.equal(e["mute-leave-cleanup-hours"].value, 24);
   e["mute-policy-enabled"].checked = true;
+  e["mute-leave-cleanup-enabled"].checked = true;
+  e["mute-leave-cleanup-hours"].value = "48";
   e["mute-tiers"].value = "2:1200\n3：3600";
   e["mute-kick-count"].value = "4";
   e["mute-kick-days"].value = "7";
-  await e.save.dispatch("click");
-  assert.deepEqual(calls.at(-1).payload.mute_policy, {
-    enabled: true, tiers: [{ count: 2, duration: 1200 }, { count: 3, duration: 3600 }],
-    kick_count: 4, kick_days: 7,
+  await e["mute-policy-save"].dispatch("click");
+  assert.deepEqual(calls.at(-1), {
+    route: "rules/mute-policy",
+    payload: {
+      platform: "aiocqhttp", bot_id: "bot", group_id: "group",
+      policy: {
+        enabled: true, tiers: [{ count: 2, duration: 1200 }, { count: 3, duration: 3600 }],
+        kick_count: 4, kick_days: 7,
+        leave_cleanup_enabled: true, leave_cleanup_hours: 48,
+      },
+    },
   });
+  assert.equal("mute_policy" in calls.at(-1).payload, false);
   const count = calls.length;
-  e["mute-tiers"].value = "bad";
-  await e.save.dispatch("click");
+  e["mute-leave-cleanup-hours"].value = "0";
+  await e["mute-policy-save"].dispatch("click");
   assert.equal(calls.length, count);
-  assert.match(e.status.textContent, /阶梯格式/);
-  assert.equal(e.save.disabled, false);
+  assert.match(e["mute-policy-status"].textContent, /清理时间必须是 1 到 87600/);
+  e["mute-leave-cleanup-hours"].value = "24";
+  e["mute-tiers"].value = "bad";
+  await e["mute-policy-save"].dispatch("click");
+  assert.equal(calls.length, count);
+  assert.match(e["mute-policy-status"].textContent, /阶梯格式/);
+  assert.equal(e["mute-policy-save"].disabled, false);
   e["mute-tiers"].value = "";
   e["mute-kick-count"].value = "";
-  await e.save.dispatch("click");
+  await e["mute-policy-save"].dispatch("click");
   assert.equal(calls.length, count);
-  assert.match(e.status.textContent, /踢出次数必须/);
+  assert.match(e["mute-policy-status"].textContent, /踢出次数必须/);
+});
+
+test("per-group policy drafts survive group changes and global settings saves", async () => {
+  const { elements: e, calls, sessionKey } = await setup(0);
+  const otherKey = JSON.stringify(["aiocqhttp", "bot-2", "group-2"]);
+  e["mute-policy-session-select"].value = otherKey;
+  await e["mute-policy-session-select"].dispatch("change");
+  e["mute-policy-enabled"].checked = true;
+  e["mute-tiers"].value = "5:600";
+  e["mute-kick-count"].value = "8";
+  e["mute-policy-session-select"].value = sessionKey;
+  await e["mute-policy-session-select"].dispatch("change");
+  assert.equal(e["mute-policy-enabled"].checked, false);
+  assert.equal(e["mute-tiers"].value, "2:1200\n3:3600");
+  e["mute-policy-session-select"].value = otherKey;
+  await e["mute-policy-session-select"].dispatch("change");
+  assert.equal(e["mute-policy-enabled"].checked, true);
+  assert.equal(e["mute-tiers"].value, "5:600");
+  assert.equal(e["mute-kick-count"].value, "8");
+  await e.save.dispatch("click");
+  assert.equal(e["mute-policy-enabled"].checked, true);
+  assert.equal(e["mute-tiers"].value, "5:600");
+  assert.equal(e["mute-kick-count"].value, "8");
+  assert.equal("mute_policy" in calls.at(-1).payload, false);
+});
+
+test("manually entering an existing group loads its policy and restores drafts", async () => {
+  const { elements: e, sessionKey } = await setup(0);
+  e["mute-policy-session-select"].value = sessionKey;
+  await e["mute-policy-session-select"].dispatch("change");
+  e["mute-tiers"].value = "unsaved invalid draft";
+  e["mute-kick-count"].value = "12";
+
+  e["mute-policy-bot"].value = "bot-2";
+  await e["mute-policy-bot"].dispatch("input");
+  e["mute-policy-group"].value = "group-2";
+  await e["mute-policy-group"].dispatch("input");
+  await e["mute-policy-group"].dispatch("change");
+  assert.equal(e["mute-policy-session-select"].value, "");
+  assert.equal(e["mute-policy-enabled"].checked, true);
+  assert.equal(e["mute-tiers"].value, "5:900");
+  assert.equal(e["mute-kick-count"].value, 6);
+  assert.equal(e["mute-kick-days"].value, 7);
+  assert.equal(e["mute-leave-cleanup-enabled"].checked, true);
+  assert.equal(e["mute-leave-cleanup-hours"].value, 48);
+  e["mute-tiers"].value = "8:100";
+
+  e["mute-policy-bot"].value = "bot";
+  await e["mute-policy-bot"].dispatch("input");
+  e["mute-policy-group"].value = "group";
+  await e["mute-policy-group"].dispatch("input");
+  assert.equal(e["mute-tiers"].value, "unsaved invalid draft");
+  assert.equal(e["mute-kick-count"].value, "12");
+  e["mute-policy-bot"].value = "bot-2";
+  await e["mute-policy-bot"].dispatch("input");
+  e["mute-policy-group"].value = "group-2";
+  await e["mute-policy-group"].dispatch("input");
+  assert.equal(e["mute-tiers"].value, "8:100");
+});
+
+test("manually entering a new group uses defaults and preserves its draft", async () => {
+  const { elements: e, calls } = await setup(0);
+  const otherKey = JSON.stringify(["aiocqhttp", "bot-2", "group-2"]);
+  e["mute-policy-session-select"].value = otherKey;
+  await e["mute-policy-session-select"].dispatch("change");
+  e["mute-policy-group"].value = "new";
+  await e["mute-policy-group"].dispatch("input");
+  assert.equal(e["mute-policy-enabled"].checked, false);
+  assert.equal(e["mute-tiers"].value, "2:1200\n3:3600");
+  assert.equal(e["mute-kick-count"].value, 0);
+  assert.equal(e["mute-kick-days"].value, 0);
+  assert.equal(e["mute-leave-cleanup-enabled"].checked, false);
+  assert.equal(e["mute-leave-cleanup-hours"].value, 24);
+  e["mute-tiers"].value = "4:500";
+  e["mute-policy-group"].value = "group-2";
+  await e["mute-policy-group"].dispatch("input");
+  assert.equal(e["mute-tiers"].value, "5:900");
+  e["mute-policy-group"].value = "new";
+  await e["mute-policy-group"].dispatch("input");
+  assert.equal(e["mute-tiers"].value, "4:500");
+  await e["mute-policy-save"].dispatch("click");
+  assert.equal(calls.at(-1).payload.group_id, "new");
+  assert.deepEqual(calls.at(-1).payload.policy.tiers, [{ count: 4, duration: 500 }]);
+});
+
+test("changing groups while a policy save is pending preserves both group drafts", async () => {
+  const { elements: e, sessionKey } = await setup(0);
+  e["mute-policy-session-select"].value = sessionKey;
+  await e["mute-policy-session-select"].dispatch("change");
+  e["mute-tiers"].value = "4:500";
+  const post = window.AstrBotPluginView.apiPost;
+  let release;
+  window.AstrBotPluginView.apiPost = async (...args) => {
+    await new Promise((resolve) => { release = resolve; });
+    return post(...args);
+  };
+  const saving = e["mute-policy-save"].dispatch("click");
+  e["mute-tiers"].value = "7:700";
+  e["mute-policy-group"].value = "new";
+  await e["mute-policy-group"].dispatch("input");
+  e["mute-tiers"].value = "8:800";
+  release();
+  await saving;
+  assert.equal(e["mute-policy-group"].value, "new");
+  assert.equal(e["mute-tiers"].value, "8:800");
+  e["mute-policy-group"].value = "group";
+  await e["mute-policy-group"].dispatch("input");
+  assert.equal(e["mute-tiers"].value, "7:700");
+  e["mute-policy-group"].value = "new";
+  await e["mute-policy-group"].dispatch("input");
+  assert.equal(e["mute-tiers"].value, "8:800");
 });
 
 test("empty lists and first additions use silent behavior and valid pagination", async () => {
@@ -319,6 +471,8 @@ test("empty lists and first additions use silent behavior and valid pagination",
 test("hides OneBot action options when aiocqhttp is not detected", async () => {
   const { elements: e } = await setup(1, false);
   assert.match(e["action-platform-status"].textContent, /尚未检测到 aiocqhttp/);
+  assert.equal(e["mute-leave-cleanup-field"].hidden, true);
+  assert.equal(e["mute-policy-section"].hidden, true);
   const behaviorMode = behaviorControl(e["global-add-behavior"].children[0], 0);
   assert.equal(e["global-add-behavior"].children[0].children[2].hidden, true);
   assert.equal(e["session-add-behavior"].children[0].children[2].hidden, true);
@@ -349,4 +503,33 @@ test("settings page contains the controls referenced by the script", async () =>
     assert.match(html, new RegExp(`<ul id="${scope}-rules"`));
     assert.match(html, new RegExp(`id="${scope}-add" type="submit" disabled`));
   }
+});
+
+
+test("saving settings refreshes changed rules and invalidates cached editors", async () => {
+  const { elements: e, settings } = await setup(1);
+  const oldRow = e["global-rules"].children[0];
+  settings.global_rules[0].pattern = "normalized";
+  await e.save.dispatch("click");
+  const newRow = e["global-rules"].children[0];
+  assert.notEqual(oldRow, newRow);
+  assert.equal(info(newRow).children[1].textContent, "normalized");
+  assert.equal(control(editor(newRow).children[1]).value, "normalized");
+});
+
+test("settings save and rule mutations share one busy guard", async () => {
+  const { elements: e } = await setup(1);
+  const post = window.AstrBotPluginView.apiPost;
+  let release;
+  window.AstrBotPluginView.apiPost = async (...args) => {
+    await new Promise(resolve => { release = resolve; });
+    return post(...args);
+  };
+  const saving = e.save.dispatch("click");
+  assert.equal(e["global-add"].disabled, true);
+  assert.equal(e.save.disabled, true);
+  release();
+  await saving;
+  assert.equal(e["global-add"].disabled, false);
+  assert.equal(e.save.disabled, false);
 });

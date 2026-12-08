@@ -7,6 +7,9 @@ import sys
 import zipfile
 from collections import OrderedDict, deque
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
@@ -24,6 +27,7 @@ from .word_filter import (
     RuleMatcher,
     add_global_rule,
     add_session_word,
+    default_session_mute_policy,
     make_group_session_key,
     normalize_settings,
     normalize_text,
@@ -190,8 +194,9 @@ class WordFilterPlugin(Star):
         self._reported_unsupported_actions: set[str] = set()
         self._seen_platforms: set[str] = set()
         self._settings_lock = asyncio.Lock()
-        self._mute_lock = asyncio.Lock()
+        self._mute_locks = {}
         self._mute_history = None
+        self._leave_cleanup_tasks = {}
 
         self.settings, imported = SettingsStore(self.database_path).initialize(data_path / "rules.json")
         self._whitelist_groups = frozenset(self.settings["whitelist_groups"])
@@ -225,6 +230,12 @@ class WordFilterPlugin(Star):
             "Save a rule's behavior",
         )
         context.register_web_api(
+            f"/{PLUGIN_NAME}/rules/mute-policy",
+            self.save_session_mute_policy,
+            ["POST"],
+            "Save a group mute policy",
+        )
+        context.register_web_api(
             f"/{PLUGIN_NAME}/rules/add",
             self.add_rule,
             ["POST"],
@@ -249,6 +260,53 @@ class WordFilterPlugin(Star):
             "Download plugin source code",
         )
 
+    async def _run_db(self, function, *args):
+        executor = getattr(self, "_db_executor", None)
+        if executor is None:
+            self._db_executor = executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="word-filter-db")
+        future = asyncio.get_running_loop().run_in_executor(executor, partial(function, *args))
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            await future
+            raise
+
+    @asynccontextmanager
+    async def _member_mute_lock(self, key, *, event_lock=False):
+        name = "_event_locks" if event_lock else "_mute_locks"
+        if not hasattr(self, name):
+            setattr(self, name, {})
+        locks = getattr(self, name)
+        entry = locks.setdefault(key, [asyncio.Lock(), 0])
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0:
+                locks.pop(key, None)
+
+    async def _match_message(self, matcher, text, normalized):
+        if normalized is None:
+            normalized = matcher.normalize_message(text)
+        result = matcher.find_simple_match(text, normalized_message=normalized)
+        if result.matched_rule is not None or not matcher._regex_rules:
+            return result
+        if not hasattr(self, "_regex_slots"):
+            self._regex_slots = asyncio.Semaphore(2)
+            self._regex_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="word-filter-regex")
+        async with self._regex_slots:
+            future = asyncio.get_running_loop().run_in_executor(
+                self._regex_executor,
+                partial(matcher.find_regex_match, text, normalized_message=normalized),
+            )
+            try:
+                return await asyncio.shield(future)
+            except asyncio.CancelledError:
+                await future
+                raise
+
     def _read_settings(self) -> dict:
         return SettingsStore(self.database_path).load()
 
@@ -260,6 +318,58 @@ class WordFilterPlugin(Star):
             **self.settings,
             "supports_onebot_actions": self._supports_onebot_actions(),
         })
+
+    @filter.on_astrbot_loaded()
+    async def restore_leave_cleanup_tasks(self) -> None:
+        try:
+            if self._mute_history is None:
+                await self._run_db(self._ensure_mute_history)
+            pending = await self._run_db(self._mute_history.pending_leave_cleanups)
+        except (OSError, sqlite3.Error) as error:
+            logger.warning(f"恢复退群后禁言计数清理任务失败：{str(error)[:300]}")
+            return
+        for session, user_id, delete_after in pending:
+            self._schedule_leave_cleanup(session, user_id, delete_after)
+
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def handle_onebot_group_member_decrease(self, event: AstrMessageEvent) -> None:
+        if self._event_platform_name(event) != ONEBOT_PLATFORM_NAME:
+            return
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if not isinstance(raw, Mapping):
+            return
+        if raw.get("post_type") != "notice" or raw.get("notice_type") != "group_decrease":
+            return
+        group_id = raw.get("group_id") or event.get_group_id()
+        user_id = raw.get("user_id")
+        if group_id is None or group_id == "" or user_id is None or user_id == "":
+            logger.warning("收到 aiocqhttp 群成员减少事件，但缺少群号或成员 ID，无法安排禁言计数清理")
+            return
+        session = make_group_session_key(
+            ONEBOT_PLATFORM_NAME,
+            str(event.message_obj.self_id),
+            str(group_id),
+        )
+        policy = self.settings["session_mute_policies"].get(session)
+        if not policy or not policy["leave_cleanup_enabled"]:
+            return
+        member_id = str(user_id)
+        key = (session, member_id)
+        async with self._member_mute_lock(key):
+            delete_after = time() + policy["leave_cleanup_hours"] * 3600
+            try:
+                if self._mute_history is None:
+                    await self._run_db(self._ensure_mute_history)
+                await self._run_db(
+                    self._mute_history.schedule_leave_cleanup,
+                    session,
+                    member_id,
+                    delete_after,
+                )
+            except (OSError, sqlite3.Error) as error:
+                logger.warning(f"安排成员退群后的禁言计数清理失败：{str(error)[:300]}")
+                return
+            self._schedule_leave_cleanup(session, member_id, delete_after)
 
     @staticmethod
     def _event_platform_name(event: AstrMessageEvent) -> str:
@@ -315,9 +425,28 @@ class WordFilterPlugin(Star):
                     return rule
         raise ValueError("未找到该屏蔽规则，可能已被删除，请刷新页面")
 
+    async def _save_settings_async(self, settings: dict) -> None:
+        # The caller holds _settings_lock until both persistence and publication finish.
+        try:
+            await self._run_db(self._write_settings, settings)
+        except asyncio.CancelledError:
+            # _run_db has waited for the successful commit before propagating cancellation.
+            self._publish_settings(settings)
+            raise
+        self._publish_settings(settings)
+
     def _save_settings(self, settings: dict) -> None:
         self._write_settings(settings)
+        self._publish_settings(settings)
+
+    def _publish_settings(self, settings: dict) -> None:
         old_settings = self.settings
+        split_keys = ("normalize_enabled", "strip_spaces", "case_sensitive",
+                      "split_guard_enabled", "split_window_seconds", "split_max_items",
+                      "global_rules", "session_rules")
+        if any(old_settings[key] != settings[key] for key in split_keys):
+            getattr(self, "_split_buffers", {}).clear()
+            self._last_prune_ts = None
         matcher_keys = (
             "global_rules",
             "case_sensitive",
@@ -387,6 +516,55 @@ class WordFilterPlugin(Star):
                 f"当前缓存 {len(self._matcher_cache)}/{MATCHER_CACHE_MAX_SIZE}。"
             )
 
+    async def _update_session_mute_policy(self, session_key: str, changes: dict) -> dict:
+        async with self._settings_lock:
+            policies = dict(self.settings["session_mute_policies"])
+            current = policies.get(session_key, default_session_mute_policy())
+            policies[session_key] = {**current, **changes}
+            settings = normalize_settings({**self.settings, "session_mute_policies": policies})
+            await self._save_settings_async(settings)
+            return settings["session_mute_policies"][session_key]
+
+    @filter.llm_tool(name="configure_group_mute_policy")
+    async def llm_configure_group_mute_policy(
+        self, event: AstrMessageEvent, action: str, changes_json: str = "{}"
+    ) -> str:
+        """View or configure the current group's mute ladder; only group owners, group admins or AstrBot admins may use it.
+
+        Args:
+            action(string): One of view, enable, disable, or update.
+            changes_json(string): For update only, a JSON object with fields tiers (array of count/duration objects in seconds), kick_count, kick_days, leave_cleanup_enabled, leave_cleanup_hours, or enabled. Omitted fields are preserved.
+        """
+        group_id = event.get_group_id()
+        if not group_id:
+            return "当前会话不是群聊，无法管理禁言阶梯。"
+        if not self._can_manage_session_rules(event):
+            return "权限不足：只有群主、群管理员或 AstrBot 管理员可以管理本群禁言阶梯。"
+        if not self._supports_onebot_actions(event):
+            return "禁言计数与阶梯处罚仅支持 aiocqhttp 平台。"
+        session_key = make_group_session_key(
+            self._event_platform_name(event), str(event.message_obj.self_id), str(group_id)
+        )
+        if action == "view":
+            policy = self.settings["session_mute_policies"].get(session_key, default_session_mute_policy())
+            return "本群禁言阶梯：" + json.dumps(policy, ensure_ascii=False)
+        if action in {"enable", "disable"}:
+            changes = {"enabled": action == "enable"}
+        elif action == "update":
+            try:
+                changes = json.loads(changes_json)
+            except (TypeError, ValueError):
+                return "禁言阶梯修改内容必须是有效的 JSON 对象。"
+            if not isinstance(changes, dict) or not changes:
+                return "请提供非空的禁言阶梯 JSON 对象。"
+        else:
+            return "操作必须是 view、enable、disable 或 update。"
+        try:
+            policy = await self._update_session_mute_policy(session_key, changes)
+        except ValueError as error:
+            return str(error)
+        return "已保存本群禁言阶梯：" + json.dumps(policy, ensure_ascii=False)
+
     @filter.llm_tool(name="add_session_blocked_word")
     async def llm_add_session_word(
         self, event: AstrMessageEvent, word: str, behavior: str = "silent",
@@ -416,7 +594,7 @@ class WordFilterPlugin(Star):
             self._validate_action_change(None, rule_behavior, self._supports_onebot_actions(event))
             async with self._settings_lock:
                 settings = add_session_word(self.settings, session_key, word, rule_behavior)
-                self._save_settings(settings)
+                await self._save_settings_async(settings)
                 behavior_info = _format_llm_rule_behavior(rule_behavior, settings)
         except ValueError as error:
             return str(error)
@@ -444,7 +622,7 @@ class WordFilterPlugin(Star):
             async with self._settings_lock:
                 settings = add_global_rule(self.settings, word, "simple", rule_behavior)
                 merge_info = _format_merged_session_rules(self.settings, settings)
-                self._save_settings(settings)
+                await self._save_settings_async(settings)
                 behavior_info = _format_llm_rule_behavior(rule_behavior, settings)
         except ValueError as error:
             return str(error)
@@ -494,7 +672,7 @@ class WordFilterPlugin(Star):
                 settings = update_rule(
                     self.settings, rule["id"], new_word, "simple", updated_behavior
                 )
-                self._save_settings(settings)
+                await self._save_settings_async(settings)
                 updated_rule = next(
                     item
                     for item in settings["session_rules"][session_key]
@@ -546,7 +724,7 @@ class WordFilterPlugin(Star):
                     updated_behavior,
                 )
                 merge_info = _format_merged_session_rules(self.settings, settings)
-                self._save_settings(settings)
+                await self._save_settings_async(settings)
                 updated_rule = next(
                     item for item in settings["global_rules"] if item["id"] == rule["id"]
                 )
@@ -697,8 +875,32 @@ class WordFilterPlugin(Star):
             try:
                 if any(value is None or value == "" for value in params.values()):
                     raise RuntimeError("缺少执行操作所需的群、用户或消息标识")
-                if action == "set_group_ban" and self.settings["mute_policy"]["enabled"]:
+                if action == "set_group_ban":
                     await self._execute_counted_mute(event, params, mode == "recall_mute_kick")
+                elif action == "set_group_kick" and mode == "recall_mute_kick":
+                    session = make_group_session_key(
+                        platform_name,
+                        str(event.message_obj.self_id),
+                        str(params["group_id"]),
+                    )
+                    user_id = str(params["user_id"])
+                    async with self._member_mute_lock((session, user_id)):
+                        await self._call_group_action(event, action, **params)
+                        try:
+                            if self._mute_history is None:
+                                await self._run_db(self._ensure_mute_history)
+                            await self._run_db(self._mute_history.clear, session, user_id)
+                        except (OSError, sqlite3.Error) as error:
+                            clear_failure_key = (platform_name, "clear_mute_history")
+                            if clear_failure_key not in self._reported_action_failures:
+                                self._reported_action_failures.add(clear_failure_key)
+                                logger.warning(
+                                    f"撤回禁言踢出成功，但清空累计次数失败（{platform_name}）：{str(error)[:300]}"
+                                )
+                        else:
+                            self._reported_action_failures.discard(
+                                (platform_name, "clear_mute_history")
+                            )
                 else:
                     await self._call_group_action(event, action, **params)
             except Exception as error:
@@ -710,19 +912,67 @@ class WordFilterPlugin(Star):
             else:
                 self._reported_action_failures.discard(failure_key)
 
+    def _ensure_mute_history(self):
+        if self._mute_history is None:
+            self._mute_history = MuteHistory(self.database_path)
+
+    def _schedule_leave_cleanup(self, session: str, user_id: str, delete_after: float) -> None:
+        tasks = getattr(self, "_leave_cleanup_tasks", None)
+        if tasks is None:
+            self._leave_cleanup_tasks = tasks = {}
+        key = (session, user_id)
+        current = tasks.get(key)
+        if current is not None and not current.done():
+            current.cancel()
+        tasks[key] = asyncio.create_task(
+            self._run_leave_cleanup(session, user_id, delete_after)
+        )
+
+    async def _run_leave_cleanup(self, session: str, user_id: str, delete_after: float) -> None:
+        key = (session, user_id)
+        try:
+            while True:
+                await asyncio.sleep(max(0, delete_after - time()))
+                try:
+                    async with self._member_mute_lock(key):
+                        if self._mute_history is None:
+                            await self._run_db(self._ensure_mute_history)
+                        await self._run_db(
+                            self._mute_history.cleanup_member_if_due,
+                            session,
+                            user_id,
+                            time(),
+                        )
+                    return
+                except (OSError, sqlite3.Error) as error:
+                    logger.warning(
+                        f"清理退群成员禁言计数失败，将在 60 秒后重试：{str(error)[:300]}"
+                    )
+                    await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            tasks = getattr(self, "_leave_cleanup_tasks", {})
+            if tasks.get(key) is asyncio.current_task():
+                tasks.pop(key, None)
+
     async def _execute_counted_mute(self, event, params: dict, already_kicking: bool) -> None:
-        async with self._mute_lock:
-            policy = self.settings["mute_policy"]
-            if not policy["enabled"]:
+        session = make_group_session_key(
+            str(event.get_platform_name()), str(event.message_obj.self_id), str(params["group_id"])
+        )
+        user_id = str(params["user_id"])
+        async with self._member_mute_lock((session, user_id)):
+            policy = self.settings["session_mute_policies"].get(session)
+            if not policy or not policy["enabled"]:
                 await self._call_group_action(event, "set_group_ban", **params)
                 return
             if self._mute_history is None:
-                self._mute_history = MuteHistory(self.database_path)
+                await self._run_db(self._ensure_mute_history)
             session = make_group_session_key(
                 str(event.get_platform_name()), str(event.message_obj.self_id), str(params["group_id"])
             )
             user_id = str(params["user_id"])
-            next_count = self._mute_history.count(session, user_id) + 1
+            next_count = await self._run_db(self._mute_history.count, session, user_id) + 1
             for tier in policy["tiers"]:
                 if tier["count"] > next_count:
                     break
@@ -730,15 +980,29 @@ class WordFilterPlugin(Star):
             await self._call_group_action(event, "set_group_ban", **params)
             now = time()
             try:
-                self._mute_history.record(session, user_id, now)
+                await self._run_db(self._mute_history.record, session, user_id, now)
             except (OSError, sqlite3.Error) as error:
                 raise RuntimeError(f"禁言已成功，但计数保存失败：{error}") from error
             if policy["kick_count"] and not already_kicking:
                 count = next_count
                 if policy["kick_days"]:
-                    count = self._mute_history.count(session, user_id, now - policy["kick_days"] * 86400)
+                    count = await self._run_db(self._mute_history.count, session, user_id, now - policy["kick_days"] * 86400)
                 if count >= policy["kick_count"]:
-                    await self._execute_behavior_actions(event, "kick")
+                    failure_key = (str(event.get_platform_name()), "set_group_kick")
+                    try:
+                        await self._call_group_action(
+                            event, "set_group_kick", group_id=params["group_id"], user_id=params["user_id"]
+                        )
+                    except Exception as error:
+                        if failure_key not in self._reported_action_failures:
+                            self._reported_action_failures.add(failure_key)
+                            logger.warning(f"屏蔽命中后执行踢出失败（{failure_key[0]}）：{str(error)[:300]}")
+                    else:
+                        self._reported_action_failures.discard(failure_key)
+                        try:
+                            await self._run_db(self._mute_history.clear, session, user_id)
+                        except (OSError, sqlite3.Error) as error:
+                            raise RuntimeError(f"踢出已成功，但累计次数清空失败：{error}") from error
 
     @staticmethod
     def _can_manage_session_rules(event: AstrMessageEvent) -> bool:
@@ -765,6 +1029,34 @@ class WordFilterPlugin(Star):
         command = parts[0]
         if not command.startswith("/") and getattr(event, "is_at_or_wake_command", False):
             command = "/" + command
+        if command == "/禁言阶梯":
+            if not self._can_manage_session_rules(event):
+                return CommandResult("权限不足：只有群主、群管理员或 AstrBot 管理员可以管理本群禁言阶梯。", False)
+            if not self._supports_onebot_actions(event):
+                return CommandResult("禁言计数与阶梯处罚仅支持 aiocqhttp 平台。", False)
+            usage = "用法：/禁言阶梯 查看|开启|关闭；/禁言阶梯 修改 <JSON对象>"
+            if len(parts) < 2:
+                return CommandResult(usage, False)
+            action = parts[1]
+            if action == "查看" and len(parts) == 2:
+                policy = self.settings["session_mute_policies"].get(session_key, default_session_mute_policy())
+                return CommandResult("本群禁言阶梯：" + json.dumps(policy, ensure_ascii=False), True)
+            if action in {"开启", "关闭"} and len(parts) == 2:
+                changes = {"enabled": action == "开启"}
+            elif action == "修改" and len(parts) == 3:
+                try:
+                    changes = json.loads(parts[2])
+                except json.JSONDecodeError:
+                    return CommandResult("禁言阶梯修改内容必须是有效的 JSON 对象。", False)
+                if not isinstance(changes, dict) or not changes:
+                    return CommandResult("请提供非空的禁言阶梯 JSON 对象。", False)
+            else:
+                return CommandResult(usage, False)
+            try:
+                policy = await self._update_session_mute_policy(session_key, changes)
+            except ValueError as error:
+                return CommandResult(str(error), False)
+            return CommandResult("已保存本群禁言阶梯：" + json.dumps(policy, ensure_ascii=False), True)
         if command == "/屏蔽词":
             if len(parts) < 2:
                 return CommandResult(f"用法：/屏蔽词 添加 <词语>、/屏蔽词 删除 <词语>、/屏蔽词 列表；添加可带 {COMMAND_USAGE}", False)
@@ -801,7 +1093,7 @@ class WordFilterPlugin(Star):
                         if action == "添加"
                         else remove_session_word(self.settings, session_key, pattern)
                     )
-                    self._save_settings(settings)
+                    await self._save_settings_async(settings)
             except ValueError as error:
                 return CommandResult(str(error), False)
             behavior_info = (
@@ -856,7 +1148,7 @@ class WordFilterPlugin(Star):
                     _format_merged_session_rules(self.settings, settings)
                     if action == "添加" else ""
                 )
-                self._save_settings(settings)
+                await self._save_settings_async(settings)
         except ValueError as error:
             return CommandResult(str(error), False)
         behavior_info = (
@@ -890,6 +1182,24 @@ class WordFilterPlugin(Star):
             headers={"Content-Disposition": f'attachment; filename="{PLUGIN_NAME}-source.zip"'},
         )
 
+    async def save_session_mute_policy(self):
+        payload = await request.json(default=None)
+        if not isinstance(payload, dict) or not isinstance(payload.get("policy"), dict):
+            return error_response("请提供群会话和禁言阶梯配置", status_code=400)
+        platform = payload.get("platform")
+        bot_id = payload.get("bot_id")
+        group_id = payload.get("group_id")
+        if platform != ONEBOT_PLATFORM_NAME or not self._supports_onebot_actions():
+            return error_response("禁言计数与阶梯处罚仅支持 aiocqhttp 平台", status_code=400)
+        if not all(isinstance(value, str) and value.strip() for value in (bot_id, group_id)):
+            return error_response("请填写机器人 ID 和群号", status_code=400)
+        session_key = make_group_session_key(platform, bot_id.strip(), group_id.strip())
+        try:
+            await self._update_session_mute_policy(session_key, payload["policy"])
+        except ValueError as error:
+            return error_response(str(error), status_code=400)
+        return json_response({"saved": True, "settings": self.settings})
+
     async def save_rule_behavior(self):
         payload = await request.json(default=None)
         if not isinstance(payload, dict) or "behavior" not in payload:
@@ -907,7 +1217,7 @@ class WordFilterPlugin(Star):
                     updated_rule.get("behavior", settings["behavior"]),
                     self._supports_onebot_actions(),
                 )
-                self._save_settings(settings)
+                await self._save_settings_async(settings)
         except ValueError as error:
             return error_response(str(error), status_code=400)
         return json_response({"saved": True})
@@ -948,7 +1258,7 @@ class WordFilterPlugin(Star):
                     added_rule.get("behavior"),
                     self._supports_onebot_actions(),
                 )
-                self._save_settings(settings)
+                await self._save_settings_async(settings)
         except ValueError as error:
             return error_response(str(error), status_code=400)
         return json_response({
@@ -975,7 +1285,7 @@ class WordFilterPlugin(Star):
                     self._supports_onebot_actions(),
                 )
                 merge_info = _format_merged_session_rules(self.settings, settings)
-                self._save_settings(settings)
+                await self._save_settings_async(settings)
         except ValueError as error:
             return error_response(str(error), status_code=400)
         return json_response({"saved": True, "settings": settings, "merge_info": merge_info})
@@ -987,7 +1297,7 @@ class WordFilterPlugin(Star):
         try:
             async with self._settings_lock:
                 settings = remove_rule_by_id(self.settings, payload.get("id"))
-                self._save_settings(settings)
+                await self._save_settings_async(settings)
         except ValueError as error:
             return error_response(str(error), status_code=400)
         return json_response({"saved": True, "settings": settings})
@@ -1031,19 +1341,19 @@ class WordFilterPlugin(Star):
                         "whitelist_users": payload.get(
                             "whitelist_users", self.settings["whitelist_users"]
                         ),
-                        "mute_policy": payload.get(
-                            "mute_policy", self.settings["mute_policy"]
-                        ),
                         "behavior": payload.get(
                             "behavior", self.settings["behavior"]
                         ),
                     },
                 )
+                supports_onebot = self._supports_onebot_actions()
                 self._validate_action_change(
                     self.settings["behavior"], settings["behavior"],
-                    self._supports_onebot_actions(),
+                    supports_onebot,
                 )
-                self._save_settings(settings)
+                if "mute_policy" in payload or "session_mute_policies" in payload:
+                    raise ValueError("禁言阶梯请通过群禁言策略接口按群设置")
+                await self._save_settings_async(settings)
         except ValueError as error:
             return error_response(str(error), status_code=400)
 
@@ -1051,7 +1361,23 @@ class WordFilterPlugin(Star):
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=sys.maxsize)
     async def filter_blocked_words(self, event: AstrMessageEvent):
+        # Worker awaits must not reorder fragments from the same sender.
+        sender = getattr(event, "get_sender_id", lambda: None)()
+        key = (str(event.get_platform_name()), str(event.message_obj.self_id),
+               str(event.get_group_id()), str(sender))
+        async with self._member_mute_lock(key, event_lock=True):
+            async for result in self._filter_blocked_words(event):
+                yield result
+
+    async def _filter_blocked_words(self, event: AstrMessageEvent):
         platform_name = self._event_platform_name(event)
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if (
+            platform_name == ONEBOT_PLATFORM_NAME
+            and isinstance(raw, Mapping)
+            and raw.get("post_type") == "notice"
+        ):
+            return
         self._seen_platforms.add(platform_name)
         group_id = event.get_group_id()
         if not group_id:
@@ -1094,7 +1420,8 @@ class WordFilterPlugin(Star):
             if self.settings["split_guard_enabled"] and sender_id is not None
             else None
         )
-        result = matcher.find_match(message_text, normalized_message=normalized_text)
+        matching_settings = self.settings
+        result = await self._match_message(matcher, message_text, normalized_text)
         for pattern in result.timed_out_patterns:
             if pattern not in self._timed_out_patterns:
                 logger.warning(f"正则屏蔽词超时或匹配预算耗尽，已跳过：{pattern}")
@@ -1108,13 +1435,13 @@ class WordFilterPlugin(Star):
             )
             event.stop_event()
             rule_behavior = result.matched_rule.get("behavior", {})
-            mode = rule_behavior.get("mode", self.settings["behavior"]["mode"])
+            mode = rule_behavior.get("mode", matching_settings["behavior"]["mode"])
             mute_duration = rule_behavior.get(
-                "mute_duration", self.settings["behavior"]["mute_duration"]
+                "mute_duration", matching_settings["behavior"]["mute_duration"]
             )
             if mode == "reply":
                 yield event.plain_result(
-                    rule_behavior.get("reply", self.settings["behavior"]["reply"])
+                    rule_behavior.get("reply", matching_settings["behavior"]["reply"])
                 )
             elif mode != "silent":
                 if mode in ONEBOT_ACTION_MODES and not self._supports_onebot_actions(event):
@@ -1128,7 +1455,8 @@ class WordFilterPlugin(Star):
             return
 
         if (
-            self.settings["split_guard_enabled"]
+            self.settings is matching_settings
+            and self.settings["split_guard_enabled"]
             and sender_id is not None
             and not is_self_message
         ):
@@ -1144,7 +1472,7 @@ class WordFilterPlugin(Star):
                 normalized_text
                 if normalized_text is not None
                 else matcher.normalize_message(message_text)
-            )[:1000]
+            )
             entries.append(
                 {
                     "text": normalized_text,
@@ -1160,28 +1488,13 @@ class WordFilterPlugin(Star):
                 buffers.popitem(last=False)
 
             if len(entries) >= 2:
-                joined_parts = []
-                boundaries = []
-                total_length = 0
-                searchable_total_length = 0
-                for index, entry in enumerate(entries):
-                    remaining = 1000 - total_length
-                    part = entry["text"][:remaining]
-                    joined_parts.append(part)
-                    total_length += len(part)
-                    searchable_total_length += (
-                        len(part) if self.settings["case_sensitive"] else len(part.casefold())
-                    )
-                    if index < len(entries) - 1 and len(part) == len(entry["text"]):
-                        boundaries.append(searchable_total_length)
-                    if len(part) < len(entry["text"]):
-                        break
-                joined = "".join(joined_parts)
-                cross_rule = matcher.find_cross_match(
-                    joined,
-                    boundaries,
-                    boundaries_casefolded=not self.settings["case_sensitive"],
-                )
+                # Only matches crossing into the newest message can be newly actionable.
+                # casefold can expand a pattern (e.g. ß -> ss), so use searchable length.
+                context_length = matcher.cross_context_length
+                previous = "".join(entry["text"] for entry in list(entries)[:-1])[-context_length:]
+                current = entries[-1]["text"][:context_length]
+                joined = previous + current
+                cross_rule = matcher.find_cross_match(joined, [len(previous)])
                 if cross_rule is not None:
                     matched_entries = list(entries)
                     buffers.pop(buffer_key, None)
@@ -1200,11 +1513,26 @@ class WordFilterPlugin(Star):
                         )
                     return
 
+            # Keep the tail for the next boundary, not the beginning of long messages.
+            if entries:
+                entries[-1]["text"] = entries[-1]["text"][-matcher.cross_context_length:]
+
         if command_result is not None:
             event.stop_event()
             yield event.plain_result(command_result.reply)
 
     async def terminate(self) -> None:
+        cleanup_tasks = list(getattr(self, "_leave_cleanup_tasks", {}).values())
+        for task in cleanup_tasks:
+            task.cancel()
+        if cleanup_tasks:
+            await asyncio.gather(*cleanup_tasks, return_exceptions=True)
+        getattr(self, "_leave_cleanup_tasks", {}).clear()
         if self._mute_history is not None:
-            self._mute_history.close()
+            await self._run_db(self._mute_history.close)
             self._mute_history = None
+        for name in ("_db_executor", "_regex_executor"):
+            executor = getattr(self, name, None)
+            if executor is not None:
+                await asyncio.to_thread(executor.shutdown, wait=True)
+                delattr(self, name)

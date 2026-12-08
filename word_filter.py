@@ -68,7 +68,7 @@ def normalize_settings(payload: object) -> dict:
         "global_rules", "session_rules", "case_sensitive", "use_ac_automaton",
         "regex_timeout_ms", "behavior", "normalize_enabled", "strip_spaces",
         "split_guard_enabled", "split_window_seconds", "split_max_items",
-        "whitelist_groups", "whitelist_users", "mute_policy",
+        "whitelist_groups", "whitelist_users", "mute_policy", "session_mute_policies",
     }
     if any(key not in allowed_fields for key in payload):
         raise ValueError("设置包含不支持的字段")
@@ -167,6 +167,26 @@ def normalize_settings(payload: object) -> dict:
         if normalized_rules:
             normalized_sessions[session_key] = normalized_rules
 
+    session_mute_policies = payload.get("session_mute_policies", {})
+    if not isinstance(session_mute_policies, dict) or len(session_mute_policies) > MAX_SESSIONS:
+        raise ValueError(f"群禁言策略必须是对象，且群数不能超过 {MAX_SESSIONS}")
+    normalized_policies = {}
+    for session_key, policy in session_mute_policies.items():
+        if not isinstance(session_key, str) or len(session_key) > 512:
+            raise ValueError("群禁言策略会话标识无效")
+        try:
+            parts = json.loads(session_key)
+        except (ValueError, TypeError) as error:
+            raise ValueError("群禁言策略会话标识无效") from error
+        if (
+            not isinstance(parts, list) or len(parts) != 3
+            or parts[0] != "aiocqhttp"
+            or any(not isinstance(part, str) or not part or part != part.strip() for part in parts)
+            or make_group_session_key(*parts) != session_key
+        ):
+            raise ValueError("群禁言策略仅支持有效的 aiocqhttp 群会话标识")
+        normalized_policies[session_key] = _normalize_mute_policy(policy)
+
     total_rules = len(normalized_global) + sum(
         len(rules) for rules in normalized_sessions.values()
     )
@@ -215,6 +235,7 @@ def normalize_settings(payload: object) -> dict:
         "whitelist_groups": whitelist_groups,
         "whitelist_users": whitelist_users,
         "mute_policy": _normalize_mute_policy(payload.get("mute_policy", {})),
+        "session_mute_policies": normalized_policies,
         "behavior": {
             "mode": mode,
             "reply": reply,
@@ -223,13 +244,24 @@ def normalize_settings(payload: object) -> dict:
     }
 
 
+def default_session_mute_policy() -> dict:
+    return _normalize_mute_policy({
+        "tiers": [{"count": 2, "duration": 1200}, {"count": 3, "duration": 3600}],
+    })
+
+
 def _normalize_mute_policy(value: object) -> dict:
-    if not isinstance(value, dict) or set(value) - {"enabled", "tiers", "kick_count", "kick_days"}:
+    if not isinstance(value, dict) or set(value) - {
+        "enabled", "tiers", "kick_count", "kick_days",
+        "leave_cleanup_enabled", "leave_cleanup_hours",
+    }:
         raise ValueError("禁言计数配置无效")
     enabled = value.get("enabled", False)
     tiers = value.get("tiers", [])
     kick_count = value.get("kick_count", 0)
     kick_days = value.get("kick_days", 0)
+    leave_cleanup_enabled = value.get("leave_cleanup_enabled", False)
+    leave_cleanup_hours = value.get("leave_cleanup_hours", 24)
     if not isinstance(enabled, bool):
         raise ValueError("禁言计数开关必须为布尔值")
     if not isinstance(tiers, list) or len(tiers) > 100:
@@ -250,7 +282,22 @@ def _normalize_mute_policy(value: object) -> dict:
         raise ValueError("踢出次数必须是 0 到 1000000 之间的整数")
     if isinstance(kick_days, bool) or not isinstance(kick_days, int) or not 0 <= kick_days <= 36500:
         raise ValueError("踢出统计天数必须是 0 到 36500 之间的整数")
-    return {"enabled": enabled, "tiers": normalized_tiers, "kick_count": kick_count, "kick_days": kick_days}
+    if not isinstance(leave_cleanup_enabled, bool):
+        raise ValueError("退群后禁言计数自动清理开关必须为布尔值")
+    if (
+        isinstance(leave_cleanup_hours, bool)
+        or not isinstance(leave_cleanup_hours, int)
+        or not 1 <= leave_cleanup_hours <= 87600
+    ):
+        raise ValueError("退群后禁言计数清理时间必须是 1 到 87600 小时之间的整数")
+    return {
+        "enabled": enabled,
+        "tiers": normalized_tiers,
+        "kick_count": kick_count,
+        "kick_days": kick_days,
+        "leave_cleanup_enabled": leave_cleanup_enabled,
+        "leave_cleanup_hours": leave_cleanup_hours,
+    }
 
 
 def _normalize_whitelist(value: object, label: str) -> list[str]:
@@ -587,6 +634,7 @@ class RuleMatcher:
             simple_patterns = [
                 (pattern.casefold(), rule) for pattern, rule in simple_patterns
             ]
+        self.cross_context_length = max(1, max((len(pattern) for pattern, _ in simple_patterns), default=1) - 1)
         self._cross_patterns = simple_patterns
         self._cross_automaton = None
         self._regex_rules = (
@@ -620,7 +668,15 @@ class RuleMatcher:
     def is_global_rule(self, rule: dict) -> bool:
         return id(rule) in self._global_rule_ids
 
-    def find_match(
+    def find_match(self, message: str, *, normalized_message: str | None = None) -> MatchResult:
+        if normalized_message is None:
+            normalized_message = self.normalize_message(message)
+        result = self.find_simple_match(message, normalized_message=normalized_message)
+        if result.matched_rule is not None:
+            return result
+        return self.find_regex_match(message, normalized_message=normalized_message)
+
+    def find_simple_match(
         self, message: str, *, normalized_message: str | None = None
     ) -> MatchResult:
         if normalized_message is None:
@@ -639,6 +695,11 @@ class RuleMatcher:
             if rule is not None:
                 return MatchResult(rule)
 
+        return MatchResult(None)
+
+    def find_regex_match(self, message: str, *, normalized_message: str | None = None) -> MatchResult:
+        if normalized_message is None:
+            normalized_message = self.normalize_message(message)
         regex_message = (
             normalize_text(message, strip_spaces=False)
             if self.normalize_enabled and self.strip_spaces

@@ -3,8 +3,18 @@ const status = document.getElementById("status");
 const behaviorSelect = document.getElementById("behavior");
 const muteDurationField = document.getElementById("mute-duration-field");
 const sessionSelect = document.getElementById("session-select");
+const mutePolicySelect = document.getElementById("mute-policy-session-select");
 const addButtons = [document.getElementById("global-add"), document.getElementById("session-add")];
 const pageSize = 10;
+const defaultMutePolicy = {
+  enabled: false,
+  tiers: [{ count: 2, duration: 1200 }, { count: 3, duration: 3600 }],
+  kick_count: 0,
+  kick_days: 0,
+  leave_cleanup_enabled: false,
+  leave_cleanup_hours: 24,
+};
+const mutePolicyDrafts = new Map();
 const pages = { global: 0, session: 0 };
 const ruleRows = new Map();
 const modeOptions = [
@@ -17,6 +27,7 @@ const behaviorModeSelects = new Set();
 let supportsOnebotActions = false;
 let knownSessions = new Map();
 let currentSettings;
+let activeMutePolicyKey = "";
 let busy = false;
 
 function showStatus(message, kind = "") {
@@ -194,7 +205,7 @@ function createRuleRow(scope, session, rule) {
 
   edit.addEventListener("click", () => { editor.hidden = false; });
   cancel.addEventListener("click", () => {
-    ruleRows.delete(rule.id);
+    discardRuleRow(rule.id);
     renderRules(currentSettings);
   });
   save.addEventListener("click", async () => {
@@ -211,12 +222,20 @@ function createRuleRow(scope, session, rule) {
   confirmDelete.addEventListener("click", async () => {
     await mutateRule("rules/delete", { id: rule.id }, listStatus, "删除", { scope, id: rule.id });
   });
-  return { row, controls: [...controls, edit, remove, save, cancel, confirmDelete, cancelDelete] };
+  return { signature: JSON.stringify(rule), row, controls: [...controls, edit, remove, save, cancel, confirmDelete, cancelDelete] };
+}
+
+function discardRuleRow(id) {
+  const entry = ruleRows.get(id);
+  if (entry) for (const control of entry.controls) behaviorModeSelects.delete(control);
+  ruleRows.delete(id);
 }
 
 function setBusy(value) {
   busy = value;
   addButtons.forEach((button) => { button.disabled = value; });
+  document.getElementById("save").disabled = value;
+  document.getElementById("mute-policy-save").disabled = value;
   for (const entry of ruleRows.values()) entry.controls.forEach((control) => { control.disabled = value; });
   if (currentSettings) updatePagination();
 }
@@ -243,13 +262,14 @@ function renderRules(settings, focus = null) {
       if (index >= 0) pages[scope] = Math.floor(index / pageSize);
     }
   }
-  for (const id of ruleRows.keys()) if (!activeIds.has(id)) ruleRows.delete(id);
+  for (const id of ruleRows.keys()) if (!activeIds.has(id)) discardRuleRow(id);
   updatePagination();
   for (const scope of ["global", "session"]) {
     const container = document.getElementById(`${scope}-rules`);
     container.replaceChildren();
     const entries = ruleEntries(settings, scope);
     for (const { rule, session } of entries.slice(pages[scope] * pageSize, (pages[scope] + 1) * pageSize)) {
+      if (ruleRows.has(rule.id) && ruleRows.get(rule.id).signature !== JSON.stringify(rule)) discardRuleRow(rule.id);
       if (!ruleRows.has(rule.id)) ruleRows.set(rule.id, createRuleRow(scope, session, rule));
       const entry = ruleRows.get(rule.id);
       entry.controls.forEach((control) => { control.disabled = busy; });
@@ -278,6 +298,7 @@ function renderRules(settings, focus = null) {
     sessionSelect.append(option);
   }
   sessionSelect.value = knownSessions.has(selected) ? selected : "";
+  renderMutePolicySessions(settings);
 }
 
 async function mutateRule(route, payload, resultStatus, verb, focus) {
@@ -289,7 +310,7 @@ async function mutateRule(route, payload, resultStatus, verb, focus) {
   setMessage(resultStatus, `正在${verb}…`);
   try {
     const result = await bridge.apiPost(route, payload);
-    if (route !== "rules/add") ruleRows.delete(payload.id);
+    if (route !== "rules/add") discardRuleRow(payload.id);
     const target = route === "rules/add" ? { scope: payload.scope, id: result.rule_id } : focus;
     renderRules(result.settings, target);
     setMessage(resultStatus, `${verb}成功。${result.merge_info ?? ""}`, "success");
@@ -314,6 +335,8 @@ function setOnebotActionSupport(supported) {
   status.textContent = supportsOnebotActions
     ? "检测到 aiocqhttp：可配置撤回、禁言和踢出行为。"
     : "尚未检测到 aiocqhttp：撤回、禁言和踢出仅支持 aiocqhttp，相关选项已隐藏。";
+  document.getElementById("mute-leave-cleanup-field").hidden = !supportsOnebotActions;
+  document.getElementById("mute-policy-section").hidden = !supportsOnebotActions;
 }
 
 function parseIdList(value) {
@@ -334,12 +357,60 @@ function renderGlobalSettings(settings) {
   behaviorSelect.value = settings.behavior?.mode ?? "silent";
   document.getElementById("reply").value = settings.behavior?.reply ?? "";
   document.getElementById("mute-duration").value = settings.behavior?.mute_duration ?? 600;
-  const policy = settings.mute_policy ?? {};
-  document.getElementById("mute-policy-enabled").checked = policy.enabled === true;
-  document.getElementById("mute-tiers").value = (policy.tiers ?? []).map((tier) => `${tier.count}:${tier.duration}`).join("\n");
-  document.getElementById("mute-kick-count").value = policy.kick_count ?? 0;
-  document.getElementById("mute-kick-days").value = policy.kick_days ?? 0;
   syncBehaviorFields();
+}
+
+function mutePolicyKey(botId, groupId) {
+  const bot = String(botId).trim();
+  const group = String(groupId).trim();
+  return bot && group ? JSON.stringify(["aiocqhttp", bot, group]) : "";
+}
+
+function mutePolicyFormSnapshot() {
+  return {
+    enabled: document.getElementById("mute-policy-enabled").checked,
+    tiers: document.getElementById("mute-tiers").value,
+    kick_count: document.getElementById("mute-kick-count").value,
+    kick_days: document.getElementById("mute-kick-days").value,
+    leave_cleanup_enabled: document.getElementById("mute-leave-cleanup-enabled").checked,
+    leave_cleanup_hours: document.getElementById("mute-leave-cleanup-hours").value,
+  };
+}
+
+function setMutePolicyForm(policy) {
+  const value = { ...defaultMutePolicy, ...(policy ?? {}) };
+  document.getElementById("mute-policy-enabled").checked = value.enabled === true;
+  document.getElementById("mute-tiers").value = typeof value.tiers === "string"
+    ? value.tiers
+    : (value.tiers ?? defaultMutePolicy.tiers).map((tier) => `${tier.count}:${tier.duration}`).join("\n");
+  document.getElementById("mute-kick-count").value = value.kick_count;
+  document.getElementById("mute-kick-days").value = value.kick_days;
+  document.getElementById("mute-leave-cleanup-enabled").checked = value.leave_cleanup_enabled === true;
+  document.getElementById("mute-leave-cleanup-hours").value = value.leave_cleanup_hours;
+}
+
+function renderMutePolicySessions(settings) {
+  const selected = mutePolicySelect.value || mutePolicyKey(
+    document.getElementById("mute-policy-bot").value,
+    document.getElementById("mute-policy-group").value,
+  );
+  const sessions = new Set([
+    ...Object.keys(settings.session_rules ?? {}),
+    ...Object.keys(settings.session_mute_policies ?? {}),
+  ]);
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "手动填写";
+  mutePolicySelect.replaceChildren(placeholder);
+  for (const session of sessions) {
+    const parts = sessionParts(session);
+    if (!parts || parts[0] !== "aiocqhttp") continue;
+    const option = document.createElement("option");
+    option.value = session;
+    option.textContent = sessionLabel(session);
+    mutePolicySelect.append(option);
+  }
+  mutePolicySelect.value = [...mutePolicySelect.children].some((option) => option.value === selected) ? selected : "";
 }
 
 function readMuteTiers(value) {
@@ -356,6 +427,12 @@ function readNonnegativeInteger(id, label) {
   return Number(value);
 }
 
+function readPositiveInteger(id, label, max) {
+  const value = readNonnegativeInteger(id, label);
+  if (value < 1 || value > max) throw new Error(`${label}必须是 1 到 ${max} 之间的整数`);
+  return value;
+}
+
 const globalBehavior = createBehaviorEditor();
 const sessionBehavior = createBehaviorEditor();
 document.getElementById("global-add-behavior").append(globalBehavior.element);
@@ -368,6 +445,77 @@ sessionSelect.addEventListener("change", () => {
   ["session-platform", "session-bot", "session-group"].forEach((id, index) => {
     document.getElementById(id).value = parts[index];
   });
+});
+
+function activateMutePolicy(key) {
+  if (key === activeMutePolicyKey) return;
+  if (activeMutePolicyKey) mutePolicyDrafts.set(activeMutePolicyKey, mutePolicyFormSnapshot());
+  activeMutePolicyKey = key;
+  const saved = currentSettings?.session_mute_policies?.[key];
+  setMutePolicyForm(mutePolicyDrafts.get(key) ?? saved ?? defaultMutePolicy);
+}
+
+mutePolicySelect.addEventListener("change", () => {
+  const parts = sessionParts(mutePolicySelect.value);
+  const bot = document.getElementById("mute-policy-bot");
+  const group = document.getElementById("mute-policy-group");
+  bot.value = parts?.[1] ?? "";
+  group.value = parts?.[2] ?? "";
+  activateMutePolicy(mutePolicyKey(bot.value, group.value));
+});
+
+for (const id of ["mute-policy-bot", "mute-policy-group"]) {
+  const input = document.getElementById(id);
+  const updateManualGroup = () => {
+    mutePolicySelect.value = "";
+    activateMutePolicy(mutePolicyKey(
+      document.getElementById("mute-policy-bot").value,
+      document.getElementById("mute-policy-group").value,
+    ));
+  };
+  input.addEventListener("input", updateManualGroup);
+  input.addEventListener("change", updateManualGroup);
+}
+
+document.getElementById("mute-policy-save").addEventListener("click", async () => {
+  if (busy) return;
+  const resultStatus = document.getElementById("mute-policy-status");
+  const botId = document.getElementById("mute-policy-bot").value.trim();
+  const groupId = document.getElementById("mute-policy-group").value.trim();
+  const key = mutePolicyKey(botId, groupId);
+  try {
+    if (!key) throw new Error("请填写机器人 ID 和群号");
+    const snapshot = mutePolicyFormSnapshot();
+    const policy = {
+      enabled: snapshot.enabled,
+      tiers: readMuteTiers(snapshot.tiers),
+      kick_count: readNonnegativeInteger("mute-kick-count", "踢出次数"),
+      kick_days: readNonnegativeInteger("mute-kick-days", "踢出统计天数"),
+      leave_cleanup_enabled: snapshot.leave_cleanup_enabled,
+      leave_cleanup_hours: readPositiveInteger("mute-leave-cleanup-hours", "退群后清理时间", 87600),
+    };
+    if (busy) return;
+    setBusy(true);
+    setMessage(resultStatus, "正在保存…");
+    try {
+      const result = await bridge.apiPost("rules/mute-policy", {
+        platform: "aiocqhttp", bot_id: botId, group_id: groupId, policy,
+      });
+      currentSettings = result.settings;
+      const draft = activeMutePolicyKey === key ? mutePolicyFormSnapshot() : mutePolicyDrafts.get(key);
+      if (draft && JSON.stringify(draft) !== JSON.stringify(snapshot)) mutePolicyDrafts.set(key, draft);
+      else mutePolicyDrafts.delete(key);
+      renderRules(result.settings);
+      if (activeMutePolicyKey === key) mutePolicySelect.value = key;
+      setMessage(resultStatus, "此群禁言策略已保存", "success");
+    } catch (error) {
+      setMessage(resultStatus, error.message || "保存禁言策略失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  } catch (error) {
+    setMessage(resultStatus, error.message || "保存禁言策略失败", "error");
+  }
 });
 
 for (const scope of ["global", "session"]) {
@@ -413,8 +561,8 @@ document.getElementById("get-source").addEventListener("click", async () => {
 });
 
 document.getElementById("save").addEventListener("click", async () => {
-  const saveButton = document.getElementById("save");
-  saveButton.disabled = true;
+  if (busy) return;
+  setBusy(true);
   showStatus("正在保存…");
   try {
     const payload = {
@@ -428,12 +576,6 @@ document.getElementById("save").addEventListener("click", async () => {
       whitelist_groups: parseIdList(document.getElementById("whitelist-groups").value),
       whitelist_users: parseIdList(document.getElementById("whitelist-users").value),
       regex_timeout_ms: Number.parseInt(document.getElementById("regex-timeout").value, 10),
-      mute_policy: {
-        enabled: document.getElementById("mute-policy-enabled").checked,
-        tiers: readMuteTiers(document.getElementById("mute-tiers").value),
-        kick_count: readNonnegativeInteger("mute-kick-count", "踢出次数"),
-        kick_days: readNonnegativeInteger("mute-kick-days", "踢出统计天数"),
-      },
       behavior: {
         mode: behaviorSelect.value,
         reply: document.getElementById("reply").value,
@@ -441,14 +583,17 @@ document.getElementById("save").addEventListener("click", async () => {
       },
     };
     const result = await bridge.apiPost("rules/save", payload);
+    renderRules(result.settings);
     renderGlobalSettings(result.settings);
     showStatus("设置已保存", "success");
   } catch (error) {
     showStatus(error.message || "保存失败", "error");
   } finally {
-    saveButton.disabled = false;
+    setBusy(false);
   }
 });
+
+setMutePolicyForm(defaultMutePolicy);
 
 try {
   await bridge.ready();

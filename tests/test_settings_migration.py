@@ -67,29 +67,48 @@ class SettingsMigrationTests(unittest.TestCase):
         self.assertTrue(was_imported)
         self.assertEqual(imported, settings)
 
+    def test_v1_migration_keeps_legacy_policy_and_defaults_groups_to_disabled(self):
+        initial, _ = self.store.initialize(self.legacy)
+        initial["mute_policy"] = self.module.normalize_settings({
+            "mute_policy": {"enabled": True, "kick_count": 5}
+        })["mute_policy"]
+        self.store.save(initial)
+        history = self.module.MuteHistory(self.database)
+        self.addCleanup(history.close)
+        history.record("session", "user", 100)
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("DELETE FROM settings WHERE key = 'session_mute_policies'")
+            connection.execute("UPDATE settings_metadata SET value = '1' WHERE key = 'schema_version'")
+        migrated, imported = self.store.initialize(self.legacy)
+        self.assertFalse(imported)
+        self.assertEqual(migrated["session_mute_policies"], {})
+        self.assertEqual(migrated["mute_policy"], initial["mute_policy"])
+        self.assertEqual(history.count("session", "user"), 1)
+        self.assertEqual(self.store.load(), migrated)
+
     def test_schema_migrations_run_incrementally_during_initialize(self):
         initial, _ = self.store.initialize(self.legacy)
         migrations = []
 
-        def migrate_v1_to_v2(connection):
-            migrations.append(1)
+        def migrate_v2_to_v3(connection):
+            migrations.append(2)
 
         with patch.dict(
             self.store_globals,
             {
-                "CURRENT_SCHEMA_VERSION": 2,
-                "MIGRATIONS": {1: migrate_v1_to_v2},
+                "CURRENT_SCHEMA_VERSION": 3,
+                "MIGRATIONS": {2: migrate_v2_to_v3},
             },
         ):
             self.assertEqual(self.store.initialize(self.legacy), (initial, False))
-            self.assertEqual(migrations, [1])
+            self.assertEqual(migrations, [2])
             self.assertEqual(self.store.load(), initial)
             with closing(sqlite3.connect(self.database)) as connection:
                 self.assertEqual(
                     connection.execute(
                         "SELECT value FROM settings_metadata WHERE key = 'schema_version'"
                     ).fetchone()[0],
-                    "2",
+                    "3",
                 )
 
     def test_failed_schema_migration_rolls_back_version_and_data(self):
@@ -104,8 +123,8 @@ class SettingsMigrationTests(unittest.TestCase):
         with patch.dict(
             self.store_globals,
             {
-                "CURRENT_SCHEMA_VERSION": 2,
-                "MIGRATIONS": {1: fail_migration},
+                "CURRENT_SCHEMA_VERSION": 3,
+                "MIGRATIONS": {2: fail_migration},
             },
         ):
             with self.assertRaisesRegex(RuntimeError, "migration failed"):
@@ -117,7 +136,7 @@ class SettingsMigrationTests(unittest.TestCase):
                 connection.execute(
                     "SELECT value FROM settings_metadata WHERE key = 'schema_version'"
                 ).fetchone()[0],
-                "1",
+                "2",
             )
 
     def test_invalid_legacy_and_transaction_failure_can_retry_without_partial_data(self):

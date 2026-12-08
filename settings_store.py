@@ -6,8 +6,16 @@ from pathlib import Path
 
 from .word_filter import normalize_settings
 
-CURRENT_SCHEMA_VERSION = 1
-MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {}
+CURRENT_SCHEMA_VERSION = 2
+
+
+def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "INSERT INTO settings (key, value) VALUES ('session_mute_policies', '{}')"
+    )
+
+
+MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {1: _migrate_v1_to_v2}
 
 
 class SettingsStore:
@@ -58,17 +66,28 @@ class SettingsStore:
 
     @staticmethod
     def _write(connection: sqlite3.Connection, settings: dict) -> None:
-        connection.execute("DELETE FROM settings")
-        connection.execute("DELETE FROM rules")
+
         connection.executemany(
-            "INSERT INTO settings (key, value) VALUES (?, ?)",
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value != excluded.value",
             [(key, json.dumps(value, ensure_ascii=False)) for key, value in settings.items()
              if key not in {"global_rules", "session_rules"}],
         )
         groups = [(None, settings["global_rules"]), *settings["session_rules"].items()]
+        rule_ids = [rule["id"] for _, rules in groups for rule in rules]
+        if rule_ids:
+            connection.execute(
+                "DELETE FROM rules WHERE id NOT IN (" + ",".join("?" for _ in rule_ids) + ")", rule_ids
+            )
+        else:
+            connection.execute("DELETE FROM rules")
         for session, rules in groups:
             connection.executemany(
-                "INSERT INTO rules (id, session, position, type, pattern, behavior) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO rules (id, session, position, type, pattern, behavior) VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET session=excluded.session, position=excluded.position, "
+                "type=excluded.type, pattern=excluded.pattern, behavior=excluded.behavior "
+                "WHERE session IS NOT excluded.session OR position != excluded.position "
+                "OR type != excluded.type OR pattern != excluded.pattern OR behavior IS NOT excluded.behavior",
                 [(rule["id"], session, position, rule["type"], rule["pattern"],
                   json.dumps(rule["behavior"], ensure_ascii=False) if "behavior" in rule else None)
                  for position, rule in enumerate(rules)],

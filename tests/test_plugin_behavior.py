@@ -26,6 +26,7 @@ def load_plugin():
     event.filter = types.SimpleNamespace(
         llm_tool=lambda **kwargs: lambda function: function,
         event_message_type=lambda *args, **kwargs: lambda function: function,
+        on_astrbot_loaded=lambda *args, **kwargs: lambda function: function,
         EventMessageType=types.SimpleNamespace(ALL=object()),
     )
     star = types.ModuleType("astrbot.api.star")
@@ -118,7 +119,7 @@ class PluginBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 plugin = self.module.WordFilterPlugin(context)
                 self.assertEqual(plugin.settings, self.module.normalize_settings({}))
                 self.assertTrue(plugin.database_path.is_file())
-                self.assertEqual(context.register_web_api.call_count, 7)
+                self.assertEqual(context.register_web_api.call_count, 8)
                 self.assertFalse(plugin.settings["use_ac_automaton"])
                 self.assertIn(f"/{self.module.PLUGIN_NAME}/rules/add", [call.args[0] for call in context.register_web_api.call_args_list])
                 settings = self.module.add_global_rule(plugin.settings, "word")
